@@ -1,0 +1,105 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{system_reg,spi_reg}.h.
+// SPI2 and SPI2_DMA have separate gates. Check DMA RX full/TX empty
+// interrupts as well as the two master AFIFO errors used by PIO.
+priv const SPI_DMA_CLOCKS: u32 = PAC_SYSTEM_SPI2_CLK_EN_MASK | PAC_SYSTEM_SPI2_DMA_CLK_EN_MASK
+priv const SPI_DMA_RESETS: u32 = PAC_SYSTEM_SPI2_RST_MASK | PAC_SYSTEM_SPI2_DMA_RST_MASK
+priv const SPI_DMA_ENABLE: u32 = PAC_SPI2_DMA_TX_ENA_MASK | PAC_SPI2_DMA_RX_ENA_MASK
+priv const SPI_DMA_FAULTS: u32 = SPI_FAULTS | 3u32
+
+// spi_reg.h SLAVE, CLK_GATE, USER and DMA_CONF. Require spi_init's
+// polling master mode, single full-duplex frame and no DMA configuration.
+// Ignore the two read-only DMA FIFO status bits.
+priv fn spi_dma_ready() -> bool needs { Mmio } {
+    (Mmio.load(GATES_CLOCK) & SPI_DMA_CLOCKS) == SPI_DMA_CLOCKS &&
+        (Mmio.load(GATES_RESET) & SPI_DMA_RESETS) == 0 && spi_idle() &&
+        (Mmio.load(PAC_SPI2_CLK_GATE) & 7u32) == 3u32 &&
+        (Mmio.load(PAC_SPI2_SLAVE) & 0x14000000u32) == 0 &&
+        Mmio.load(PAC_SPI2_USER) == 0x180000c1u32 &&
+        Mmio.load(PAC_SPI2_DMA_INT_ENA) == 0 &&
+        (Mmio.load(PAC_SPI2_DMA_CONF) & 0x183c0000u32) == 0
+}
+
+// Invalidate the PIO frame before returning the idle controller to its
+// owner. A fresh spi_prepare or spi_transfer will synchronize via UPDATE.
+priv fn spi_dma_restore() needs { Mmio } {
+    Mmio.store(PAC_SPI2_DMA_CONF, 0u32)
+    Mmio.store(PAC_SPI2_MS_DLEN, 0u32)
+    Mmio.store(PAC_SPI2_DMA_INT_CLR, SPI_DONE | SPI_DMA_FAULTS)
+}
+
+priv fn spi_dma_abort(tx: u32, rx: u32, polls: i32, reason: i32) -> i32 needs { Mmio } {
+    let result = dma_abort(tx, rx, polls, reason)
+    if result == -5 || !spi_idle() { return -5 }
+    spi_dma_restore()
+    result
+}
+
+/// Full-duplex SPI2 master, one CS0 assertion on GDMA pair zero.
+/// See docs/spi-dma.md for exclusive ownership and recovery requirements.
+@export("esp32s3_spi_dma_transfer")
+pub fn spi_dma_transfer(src: u32, dst: u32, size: u32, desc: u32, polls: i32) -> i32 needs { Mmio } {
+    let preflight = dma_validate_pair(src, dst, size, desc, polls)
+    if preflight != 0 { return preflight }
+    if !spi_dma_ready() { return -3 }
+
+    // ESP32-S3 TRM v1.8 §3.8 IN/OUT_PERI_SEL_CH0. Require both detached
+    // (63), then verify selector 0 for SPI2 before transferring ownership.
+    if (Mmio.load(PAC_GDMA_IN_PERI_SEL_CH0) & 63u32) != 63u32 ||
+        (Mmio.load(PAC_GDMA_OUT_PERI_SEL_CH0) & 63u32) != 63u32 { return -3 }
+    Mmio.store(PAC_GDMA_IN_PERI_SEL_CH0, 0u32)
+    Mmio.store(PAC_GDMA_OUT_PERI_SEL_CH0, 0u32)
+    if ((Mmio.load(PAC_GDMA_IN_PERI_SEL_CH0) | Mmio.load(PAC_GDMA_OUT_PERI_SEL_CH0)) & 63u32) != 0 {
+        dma_detach()
+        spi_dma_restore()
+        return -4
+    }
+
+    // TRM §§30.5.6.1, 30.5.8.3. MS_DLEN encodes bits minus one.
+    // RX_EOF_EN stays clear so TRANS_DONE produces the RX descriptor EOF.
+    Mmio.store(PAC_SPI2_MS_DLEN, std.u32.wrapping_sub(size << 3u32, 1u32))
+    Mmio.store(PAC_SPI2_DMA_CONF, SPI_DMA_ENABLE)
+    dma_prepare_pair(src, dst, size, desc)
+
+    // esp-rs/esp-hal 2332dba, spi/master/dma.rs start_transfer_dma and
+    // reset_dma. Arm RX before TX, then reset the three SPI AFIFOs.
+    let tx = desc & 0xfffffu32
+    let rx = std.u32.wrapping_add(desc, 12u32) & 0xfffffu32
+    Mmio.store(DMA_TX_LINK, tx)
+    Mmio.store(DMA_RX_LINK, rx)
+    Mmio.store(DMA_RX_LINK, rx | PAC_GDMA_INLINK_START_CH0_MASK)
+    Mmio.store(DMA_TX_LINK, tx | PAC_GDMA_OUTLINK_START_CH0_MASK)
+    Mmio.store(PAC_SPI2_DMA_CONF, SPI_DMA_ENABLE | PAC_SPI2_DMA_AFIFO_RST_MASK |
+        PAC_SPI2_BUF_AFIFO_RST_MASK | PAC_SPI2_RX_AFIFO_RST_MASK)
+    Mmio.store(PAC_SPI2_DMA_INT_CLR, SPI_DONE | SPI_DMA_FAULTS)
+    if !spi_update(polls) { return spi_dma_abort(tx, rx, polls, -2) }
+    // Descriptor fetch starts before USR. Avoid clocking the peripheral
+    // if either channel has already reported a setup error (TRM §3.5).
+    if dma_fault(Mmio.load(PAC_GDMA_OUT_INT_RAW_CH0), Mmio.load(PAC_GDMA_IN_INT_RAW_CH0)) ||
+        (Mmio.load(PAC_SPI2_DMA_INT_RAW) & SPI_DMA_FAULTS) != 0 {
+        return spi_dma_abort(tx, rx, polls, -4)
+    }
+    Mmio.store(PAC_SPI2_CMD, SPI_USR)
+
+    // TRM §§3.5, 30.5.8.3. A drained DMA TX chain alone says nothing
+    // about the last clock edge or the receive descriptor writeback.
+    for _ in 0..polls {
+        let idle = spi_idle()
+        let status = Mmio.load(PAC_SPI2_DMA_INT_RAW)
+        let sent = Mmio.load(PAC_GDMA_OUT_INT_RAW_CH0)
+        let received = Mmio.load(PAC_GDMA_IN_INT_RAW_CH0)
+        if (status & SPI_DMA_FAULTS) != 0 || dma_fault(sent, received) {
+            return spi_dma_abort(tx, rx, polls, -4)
+        }
+        if idle && (status & SPI_DONE) != 0 && (sent & 8u32) != 0 && (received & 2u32) != 0 && dma_idle() {
+            if !dma_writeback_ok(desc, size) || (Mmio.load(PAC_SPI2_DMA_INT_RAW) & SPI_DMA_FAULTS) != 0 {
+                return spi_dma_abort(tx, rx, polls, -4)
+            }
+            dma_detach()
+            spi_dma_restore()
+            return 0
+        }
+    }
+    spi_dma_abort(tx, rx, polls, -2)
+}

@@ -1,0 +1,10 @@
+namespace roundtrip
+
+extern service Echo {
+    fn send(value: i32) -> i32 = "sdk_echo"
+}
+
+@export("roundtrip_echo")
+pub fn echo(value: i32) -> i32 needs { Echo } {
+    Echo.send(value)
+}

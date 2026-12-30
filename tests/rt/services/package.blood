@@ -1,0 +1,24 @@
+Package {
+    name: "services"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_main",
+            "services_anchor",
+            "esp_alloc_region",
+            "esp_alloc_init",
+            "esp_alloc_take",
+            "esp_alloc_release",
+            "esp_rtos_init",
+            "esp_rtos_spawn",
+            "esp_rtos_next",
+            "esp_rtos_yield",
+            "esp_rtos_sleep",
+            "esp_rtos_exit",
+            "esp_println_word",
+            "esp_println_decimal",
+            "esp_println_hex",
+            "esp_println_end",
+        ]
+    }
+}

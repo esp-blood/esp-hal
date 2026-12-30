@@ -1,0 +1,25 @@
+namespace hello
+
+extern service Console {
+    fn write(byte: i32, polls: i32) -> i32 = "esp32s3_uart_write"
+    fn flush(polls: i32) -> i32 = "esp32s3_uart_flush"
+}
+
+// Reuse the ROM console without choosing board pins or changing its baud rate.
+@c_fn("blood_main", signal_safe: true)
+pub fn boot() -> i32 needs { Console } {
+    let greeting = b"ESP-BLOOD S3 OK\r\n"
+    for i in 0u64..greeting.len() {
+        if Console.write(greeting[i].to_i32(), 65535) != 0 { return -1 }
+    }
+    Console.flush(65535)
+}
+
+extern service Roots {
+    @c_symbol("blood_main") fn boot() -> std.ffi.CFn<fn() -> i32>
+}
+
+@export("hello_anchor")
+pub fn anchor() -> u64 needs { Roots } {
+    Roots.boot().raw()
+}

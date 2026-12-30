@@ -1,0 +1,13 @@
+namespace esp32s3_hal
+
+test "TIMG prescaler encodes the largest divider as zero" {
+    assert timer_prescale(2) == 0x4000u32
+    assert timer_prescale(65535) == 0x1fffe000u32
+    assert timer_prescale(65536) == 0u32
+}
+
+test "TIMG elapsed ticks cross a low word rollover" {
+    assert timer_delta(0u32, 0xffffffffu32) == 1u32
+    assert timer_delta(2u32, 0xfffffffeu32) == 4u32
+    assert timer_delta(42u32, 42u32) == 0u32
+}

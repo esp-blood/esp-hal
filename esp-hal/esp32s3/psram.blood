@@ -1,0 +1,231 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,
+// spi_mem_reg}.h and include/soc/soc.h REG_SPI_MEM_BASE. SPI0 owns
+// shared PSRAM timing. SPI1 issues only USR commands from internal RAM.
+priv const PSRAM_CMD: u32 = 0x60002000u32
+priv const PSRAM_ADDR: u32 = 0x60002004u32
+priv const PSRAM_CTRL: u32 = 0x60002008u32
+priv const PSRAM_CLK: u32 = 0x60002014u32
+priv const PSRAM_USER: u32 = 0x60002018u32
+priv const PSRAM_USER1: u32 = 0x6000201cu32
+priv const PSRAM_USER2: u32 = 0x60002020u32
+priv const PSRAM_MOSI: u32 = 0x60002024u32
+priv const PSRAM_MISO: u32 = 0x60002028u32
+priv const PSRAM_MISC: u32 = 0x60002034u32
+priv const PSRAM_FCTRL: u32 = 0x6000203cu32
+priv const PSRAM_W0: u32 = 0x60002058u32
+priv const PSRAM_DDR: u32 = 0x600020e0u32
+priv const PSRAM_SRAM_CLK: u32 = 0x60003050u32
+priv const PSRAM_SMEM_AC: u32 = 0x600030dcu32
+priv const PSRAM_DIV4: u32 = 0x30103u32
+
+// ESP-IDF v6.0.2 soc/esp32s3/register/soc/efuse_reg.h RD_MAC_SPI_SYS
+// and esptool v5.7.0 targets/esp32s3.py get_psram_cap, get_psram_vendor,
+// get_pkg_version. Only default memory pads, quad flash, QFN56 and
+// embedded AP 3.3 V 8 MiB. Read shadow registers only.
+priv fn psram_package() -> bool needs { Mmio } {
+    (Mmio.load(0x60007054u32) & 0x198u32) == 0x88u32 &&
+        (Mmio.load(0x60007058u32) & 0x80000u32) == 0 &&
+        (Mmio.load(0x6000703cu32) & 0x200u32) == 0 &&
+        (Mmio.load(0x60007048u32) & 0xffff0000u32) == 0 &&
+        Mmio.load(0x6000704cu32) == 0 &&
+        (Mmio.load(0x60007050u32) & 0xe3ffffu32) == 0
+}
+
+// esp-hal 2332dba src/psram/xtensa/esp32s3.rs mspi_pin_init and S3
+// io_mux_reg.h, gpio_sig_map.h. CS1=26, HD/WP=27/28, Q/D=31/32
+// use function 0. IO4..IO7 and DQS use function 4 on 33..37.
+// Direct IO_MUX input, pull-up and drive 3. Leave flash CS0/CLK alone.
+priv fn psram_pad(pin: u32, signal: u32) -> bool needs { Mmio } {
+    let mux = PAC_IO_MUX_GPIO0 + ((pin & 63u32) << 2u32)
+    let high = if pin >= 33 { 0x4000u32 } else { 0u32 }
+    let fields = 0x7f80u32
+    let select = high | 0xf00u32
+    Mmio.store(mux, (Mmio.load(mux) & ~fields) | select)
+    if (Mmio.load(mux) & fields) != select { return false }
+    if pin == 26 { return true }
+    let route = PAC_GPIO_FUNC0_IN_SEL_CFG + ((signal & 15u32) << 2u32)
+    Mmio.store(route, Mmio.load(route) & ~PAC_GPIO_SIG0_IN_SEL_MASK)
+    (Mmio.load(route) & PAC_GPIO_SIG0_IN_SEL_MASK) == 0
+}
+
+// Shared SMEM_AC setup/hold fields 3, high delay 2, divider N=3 H=1 L=3.
+// esp-hal 2332dba set_psram_cs_timing, spi_timing_enter_mspi_low_speed_mode.
+priv fn psram_setup() -> bool needs { Mmio } {
+    if !psram_pad(26u32, 0u32) || !psram_pad(27u32, 2u32) ||
+        !psram_pad(28u32, 3u32) || !psram_pad(31u32, 0u32) ||
+        !psram_pad(32u32, 1u32) { return false }
+    for i in 0u32..5u32 {
+        if !psram_pad(33u32 + i, 7u32 + i) { return false }
+    }
+    let timing = (Mmio.load(PSRAM_SMEM_AC) & ~0x7e000fffu32) | 0x0400018fu32
+    Mmio.store(PSRAM_SMEM_AC, timing)
+    Mmio.store(PSRAM_SRAM_CLK, PSRAM_DIV4)
+    Mmio.load(PSRAM_SMEM_AC) == timing && Mmio.load(PSRAM_SRAM_CLK) == PSRAM_DIV4
+}
+
+// esp-hal 2332dba octal_spi_impl and ESP-IDF v6.0.2
+// esp_psram/esp32s3/esp_psram_impl_octal.c. Mode reads use 8 dummy
+// edges even at fixed latency. Memory reads use 18, writes use 8.
+priv const PSRAM_MRR: u32 = 0x4040u32
+priv const PSRAM_MRW: u32 = 0xc0c0u32
+priv const PSRAM_READ: u32 = 0u32
+priv const PSRAM_WRITE: u32 = 0x8080u32
+
+priv fn psram_command(op: u32, address: u32, value: u32, polls: i32) -> i32 needs { Mmio } {
+    let transmit = op == PSRAM_WRITE || op == PSRAM_MRW
+    let mode = op == PSRAM_MRR || op == PSRAM_MRW
+    let bits = if !mode { 31u32 } else if address < 4 { 15u32 } else { 7u32 }
+    let phase = if transmit { 0x08000000u32 } else { 0x10000000u32 }
+    let dummy = if op == PSRAM_MRW { 0u32 } else { 0x20000000u32 }
+    let edges = if op == PSRAM_READ { 17u32 } else if op == PSRAM_MRW { 0u32 } else { 7u32 }
+
+    // SPI_MEM_USER, USER1, USER2 use bit counts minus one. No high FIFO.
+    let user = 0xc0000000u32 | phase | dummy
+    let user1 = 0x7c000000u32 | edges
+    let user2 = 0xf0000000u32 | op
+    Mmio.store(PSRAM_USER, user)
+    Mmio.store(PSRAM_USER1, user1)
+    Mmio.store(PSRAM_USER2, user2)
+    Mmio.store(PSRAM_ADDR, address)
+    let mosi = if transmit { bits } else { 0u32 }
+    let miso = if transmit { 0u32 } else { bits }
+    Mmio.store(PSRAM_MOSI, mosi)
+    Mmio.store(PSRAM_MISO, miso)
+    Mmio.store(PSRAM_W0, if transmit { value } else { 0u32 })
+
+    // Never launch a flash command. CS0_DIS must be the only MISC
+    // selection bit and the flash controller must still be idle.
+    if (Mmio.load(PSRAM_MISC) & 0xf83u32) != 1 ||
+        Mmio.load(PSRAM_USER) != user || Mmio.load(PSRAM_USER1) != user1 ||
+        Mmio.load(PSRAM_USER2) != user2 || Mmio.load(PSRAM_ADDR) != address ||
+        Mmio.load(PSRAM_MOSI) != mosi || Mmio.load(PSRAM_MISO) != miso ||
+        (transmit && Mmio.load(PSRAM_W0) != value) { return -4 }
+    if Mmio.load(PSRAM_CMD) != 0 { return -2 }
+    Mmio.store(PSRAM_CMD, 0x40000u32)
+    for _ in 0..polls {
+        if Mmio.load(PSRAM_CMD) == 0 {
+            if op == PSRAM_MRR { return (Mmio.load(PSRAM_W0) & 0xffffu32).to_i32() }
+            if op == PSRAM_READ { Mmio.store(value, Mmio.load(PSRAM_W0)) }
+            return 0
+        }
+    }
+    -2
+}
+
+// AP Memory APS6408L-3OBMx rev 3.8 Tables 5-17 and the Espressif
+// octal driver above. Check AP vendor, 64 Mbit density, good die, 3 V,
+// WL5 and full refresh. Preserve MR0 reserved bits and the MR1 byte.
+priv fn psram_access(op: u32, address: u32, value: u32, polls: i32) -> i32 needs { Mmio } {
+    if op == PSRAM_MRR { return psram_command(op, address, 0u32, polls) }
+    let first = psram_command(PSRAM_MRR, 0u32, 0u32, polls)
+    if first < 0 { return first }
+    if (first & 0x1f00) != 0xd00 { return -5 }
+    let part = psram_command(PSRAM_MRR, 2u32, 0u32, polls)
+    if part < 0 { return part }
+    if (part & 0x4087) != 0x4083 { return -5 }
+    let latency = psram_command(PSRAM_MRR, 4u32, 0u32, polls)
+    if latency < 0 { return latency }
+    if (latency & 0xe7) != 0x40 { return -5 }
+    if op == PSRAM_MRW {
+        // esp-hal 2332dba octal_spi_impl fixed read latency 10 and drive 0.
+        let target = (first & 0xffc0) | 0x28
+        if first != target {
+            let configured = psram_command(PSRAM_MRW, 0u32, target.to_u32(), polls)
+            if configured != 0 { return configured }
+            let check = psram_command(PSRAM_MRR, 0u32, 0u32, polls)
+            if check < 0 { return check }
+            if check != target { return -6 }
+        }
+        return 8388608
+    }
+    if (first & 0x3f) != 0x28 { return -6 }
+    psram_command(op, address, value, polls)
+}
+
+// CPU0 owns both controllers with all code and data internal. Do not
+// touch the flash divider, cache, MMU, or the clock source.
+// IDF v6.0.2 system_reg.h SPI01 and spi_mem_reg.h CORE_CLK_SEL and
+// CACHE_SCTRL.SRAM_OCT. Reject PIO once the SPI0 octal mapping is active.
+priv fn psram_run(op: u32, address: u32, value: u32, polls: i32) -> i32 needs { Mmio } {
+    if polls < 1 || polls > 65535 { return -1 }
+    if !psram_package() { return -5 }
+    if (Mmio.load(PAC_SYSTEM_PERIP_CLK_EN0) & 2u32) == 0 ||
+        (Mmio.load(PAC_SYSTEM_PERIP_RST_EN0) & 2u32) != 0 ||
+        (Mmio.load(0x600030ecu32) & 3u32) != 0 ||
+        (Mmio.load(0x60003040u32) & 0x200000u32) != 0 ||
+        Mmio.load(0x60003000u32) != 0 || Mmio.load(PSRAM_CMD) != 0 { return -3 }
+    let misc = Mmio.load(PSRAM_MISC)
+    if (misc & 0xf83u32) != 2 { return -3 }
+    if !psram_setup() { return -4 }
+
+    let clock = Mmio.load(PSRAM_CLK)
+    let ctrl = Mmio.load(PSRAM_CTRL)
+    let ddr = Mmio.load(PSRAM_DDR)
+    let fctrl = Mmio.load(PSRAM_FCTRL)
+    let user = Mmio.load(PSRAM_USER)
+    let user1 = Mmio.load(PSRAM_USER1)
+    let user2 = Mmio.load(PSRAM_USER2)
+    let addr = Mmio.load(PSRAM_ADDR)
+    let mosi = Mmio.load(PSRAM_MOSI)
+    let miso = Mmio.load(PSRAM_MISO)
+    let word = Mmio.load(PSRAM_W0)
+
+    // spi_mem_reg.h. FASTRD_MODE, FCMD/FADDR/FDIN/FDOUT_OCT.
+    // DDR_EN + VAR_DUMMY without FIFO swaps. CACHE_USR_CMD_4BYTE.
+    let octal = (ctrl & ~0x01906ff8u32) | 0x2270u32
+    Mmio.store(PSRAM_MISC, 1u32)
+    Mmio.store(PSRAM_CLK, PSRAM_DIV4)
+    Mmio.store(PSRAM_CTRL, octal)
+    Mmio.store(PSRAM_DDR, 3u32)
+    Mmio.store(PSRAM_FCTRL, 2u32)
+    let result: i32 = -4
+    if Mmio.load(PSRAM_CLK) == PSRAM_DIV4 && Mmio.load(PSRAM_CTRL) == octal &&
+        Mmio.load(PSRAM_DDR) == 3 && Mmio.load(PSRAM_FCTRL) == 2 {
+        result = psram_access(op, address, value, polls)
+    }
+    // Do not reselect flash or reprogram an active transfer on timeout.
+    if result == -2 || Mmio.load(PSRAM_CMD) != 0 { return -2 }
+    Mmio.store(PSRAM_W0, word)
+    Mmio.store(PSRAM_MISO, miso)
+    Mmio.store(PSRAM_MOSI, mosi)
+    Mmio.store(PSRAM_ADDR, addr)
+    Mmio.store(PSRAM_USER2, user2)
+    Mmio.store(PSRAM_USER1, user1)
+    Mmio.store(PSRAM_USER, user)
+    Mmio.store(PSRAM_FCTRL, fctrl)
+    Mmio.store(PSRAM_DDR, ddr)
+    Mmio.store(PSRAM_CTRL, ctrl)
+    Mmio.store(PSRAM_CLK, clock)
+    Mmio.store(PSRAM_MISC, misc)
+    result
+}
+
+/// Read MR0/1 or MR2/3 as a little-endian pair, or MR4 or MR8 as a byte.
+@export("esp32s3_psram_mode")
+pub fn psram_mode(index: i32, polls: i32) -> i32 needs { Mmio } {
+    if index != 0 && index != 2 && index != 4 && index != 8 { return -1 }
+    let result = psram_run(PSRAM_MRR, index.to_u32(), 0u32, polls)
+    if result < 0 || index < 4 { result } else { result & 255 }
+}
+
+/// Configure fixed read latency on the matched die and return its capacity.
+@export("esp32s3_psram_probe")
+pub fn psram_probe(polls: i32) -> i32 needs { Mmio } {
+    psram_run(PSRAM_MRW, 0u32, 0u32, polls)
+}
+
+/// Copy one aligned word from a physical PSRAM byte offset to internal DRAM.
+@export("esp32s3_psram_read")
+pub fn psram_read(offset: u32, dst: u32, polls: i32) -> i32 needs { Mmio } {
+    if offset > 0x7ffffcu32 || (offset & 3u32) != 0 || !dma_region(dst, 4u32) { return -1 }
+    psram_run(PSRAM_READ, offset, dst, polls)
+}
+
+/// Write one aligned word at a physical PSRAM byte offset.
+@export("esp32s3_psram_write")
+pub fn psram_write(offset: u32, value: u32, polls: i32) -> i32 needs { Mmio } {
+    if offset > 0x7ffffcu32 || (offset & 3u32) != 0 { return -1 }
+    psram_run(PSRAM_WRITE, offset, value, polls)
+}

@@ -1,0 +1,19 @@
+namespace probe
+
+extern service Gpio {
+    fn read(pin: i32) -> i32 = "esp32s3_gpio_read"
+}
+
+@c_fn("probe_level", signal_safe: true)
+pub fn level(pin: i32) -> i32 needs { Gpio } {
+    Gpio.read(pin)
+}
+
+extern service Roots {
+    @c_symbol("probe_level") fn level() -> std.ffi.CFn<fn(i32) -> i32>
+}
+
+@export("probe_anchor")
+pub fn anchor() -> u64 needs { Roots } {
+    Roots.level().raw()
+}

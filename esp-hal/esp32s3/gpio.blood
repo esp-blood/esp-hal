@@ -1,0 +1,40 @@
+namespace esp32s3_hal
+
+pub extern service Mmio {
+    priv fn load(address: u32) -> u32 = "esp_blood_load32"
+    priv fn store(address: u32, value: u32) = "esp_blood_store32"
+}
+
+// IDF v6.0.2 components/soc/esp32s3/include/soc/soc_caps.h gives the same
+// mask for input and output. Exclude potential flash and PSRAM pins 26..37
+// per docs/en/api-reference/peripherals/gpio/esp32s3.inc. The caller owns
+// routing and direction. Check USB pins and strapping pins (including 46)
+// against the board before use.
+priv fn allowed(pin: i32) -> bool {
+    (pin >= 0 && pin <= 21) || (pin >= 38 && pin <= 48)
+}
+
+// See esp-rs/esp-hal@2332dba esp-hal/src/gpio/mod.rs for the bank/mask split.
+priv fn mask(pin: i32) -> u32 {
+    1u32 << (pin.to_u32() & 31u32)
+}
+
+/// Sample a configured input. Return 0, 1 or -1 for an unsupported pin.
+@export("esp32s3_gpio_read")
+pub fn read(pin: i32) -> i32 needs { Mmio } {
+    if !allowed(pin) { return -1 }
+    // GPIO_IN[1], ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/gpio_reg.h.
+    let input = if pin < 32 { PAC_GPIO_IN } else { PAC_GPIO_IN1 }
+    if (Mmio.load(input) & mask(pin)) == 0u32 { 0 } else { 1 }
+}
+
+/// Update one configured output latch. Return 0 on success or -1 on invalid input.
+@export("esp32s3_gpio_write")
+pub fn write(pin: i32, level: i32) -> i32 needs { Mmio } {
+    if !allowed(pin) || (level != 0 && level != 1) { return -1 }
+    // GPIO_OUT[1]_W1TS and W1TC, ESP-IDF v6.0.2 esp32s3 gpio_reg.h.
+    let set = if pin < 32 { PAC_GPIO_OUT_W1TS } else { PAC_GPIO_OUT1_W1TS }
+    let clear = if pin < 32 { PAC_GPIO_OUT_W1TC } else { PAC_GPIO_OUT1_W1TC }
+    Mmio.store(if level == 1 { set } else { clear }, mask(pin))
+    0
+}

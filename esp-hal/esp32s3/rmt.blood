@@ -1,0 +1,155 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 §37.3.3 and register 37.7. Select XTAL (3), divide
+// by 0 + 1 + 0/1, enable the register, RAM and source clocks, use NONFIFO.
+// ESP-IDF v6.0.2 components/esp_hal_rmt/esp32s3/include/hal/rmt_ll.h
+// rmt_ll_set_group_clock_src and soc/esp32s3/include/soc/clk_tree_defs.h
+// confirm selector 3 and 40 MHz. Keep the channel divider at 2 for 50 ns.
+priv const RMT_CLOCK: u32 = PAC_RMT_CLK_EN_MASK | PAC_RMT_SCLK_ACTIVE_MASK
+    | 0x03040000u32 | PAC_RMT_MEM_CLK_FORCE_ON_MASK | PAC_RMT_APB_FIFO_MASK_MASK
+// TRM §37.3.4.1, register 37.3. One block, idle low, no wrap, loop or carrier.
+priv const RMT_TX: u32 = 0x00010200u32 | PAC_RMT_IDLE_OUT_EN_CH0_MASK
+priv const RMT_STOP: u32 = PAC_RMT_TX_STOP_CH0_MASK
+priv const RMT_UPDATE: u32 = PAC_RMT_CONF_UPDATE_CH0_MASK
+priv const RMT_EVENTS: u32 = PAC_RMT_CH0_TX_END_INT_RAW_MASK | PAC_RMT_CH0_ERR_INT_RAW_MASK
+priv const RMT_ERRORS: u32 = PAC_RMT_APB_MEM_WR_ERR_CH0_MASK | PAC_RMT_MEM_EMPTY_CH0_MASK
+
+priv fn rmt_clocked() -> bool needs { Mmio } {
+    (Mmio.load(GATES_CLOCK) & PAC_SYSTEM_RMT_CLK_EN_MASK) != 0u32 &&
+        (Mmio.load(GATES_RESET) & PAC_SYSTEM_RMT_RST_MASK) == 0u32
+}
+
+priv fn rmt_configured() -> bool needs { Mmio } {
+    rmt_clocked() && Mmio.load(PAC_RMT_SYS_CONF) == RMT_CLOCK &&
+        (Mmio.load(PAC_RMT_CH0CONF0) & ~RMT_STOP) == RMT_TX
+}
+
+// Treat any non-reset FSM value as busy (TRM register 37.9).
+priv fn rmt_idle() -> bool needs { Mmio } {
+    (Mmio.load(PAC_RMT_CH0CONF0) & RMT_STOP) == 0u32 &&
+        (Mmio.load(PAC_RMT_CH0STATUS) & PAC_RMT_STATE_CH0_MASK) == 0u32
+}
+
+priv fn rmt_ready() -> i32 needs { Mmio } {
+    if !rmt_configured() || !rmt_idle() { return -3 }
+    if (Mmio.load(PAC_RMT_CH0STATUS) & RMT_ERRORS) != 0u32 { return -4 }
+    0
+}
+
+// TRM §37.3.2.2-3, IDF v6.0.2 soc/esp32s3/ld/esp32s3.peripherals.ld
+// RMTMEM. Block 0 is 48 contiguous 32-bit words, addressed only while idle.
+priv fn rmt_word(index: i32) -> u32 {
+    PAC_RMT_BASE + 0x800u32 + ((index.to_u32() & 63u32) << 2u32)
+}
+
+// TRM §37.3.2.1, equations 37.1-2. With APB >= 40 MHz require both
+// 15-bit durations to exceed 275 ns. Bits 15 and 31 carry the levels.
+priv fn rmt_pulse(word: u32) -> bool {
+    (word & 0x7fffu32) >= 6u32 && ((word >> 16u32) & 0x7fffu32) >= 6u32
+}
+
+// Avoid treating stale pulses as newly staged words after a failed clear.
+priv fn rmt_discard(result: i32) -> i32 needs { Mmio } {
+    Mmio.store(PAC_RMT_INT_CLR, RMT_EVENTS)
+    for index in 0..48i32 {
+        let address = rmt_word(index)
+        Mmio.store(address, 0u32)
+        if Mmio.load(address) != 0u32 { return -4 }
+    }
+    result
+}
+
+/// Reserve the entire peripheral and serialize SYSTEM access before init.
+@export("esp32s3_rmt_init")
+pub fn rmt_init() -> i32 needs { Mmio } {
+    if rmt_clocked() && !rmt_idle() { return -3 }
+    if gates_enable(PAC_SYSTEM_RMT_CLK_EN_MASK) != 0 { return -3 }
+    Mmio.store(PAC_RMT_SYS_CONF, RMT_CLOCK)
+    if Mmio.load(PAC_RMT_SYS_CONF) != RMT_CLOCK { return -3 }
+    Mmio.store(PAC_RMT_INT_ENA, 0u32)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | RMT_UPDATE)
+    let ready = rmt_ready()
+    if ready != 0 { return ready }
+    rmt_discard(0)
+}
+
+/// Caller prepares a low push-pull output, using gpio_claim_output for extended pads.
+@export("esp32s3_rmt_route")
+pub fn rmt_route(pin: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(pin) && !gpio_extended_pad(pin) { return -1 }
+    let ready = rmt_ready()
+    if ready != 0 { return ready }
+    // IDF v6.0.2 soc/esp32s3/include/soc/gpio_sig_map.h RMT_SIG_OUT0_IDX.
+    matrix_output(pin, 81u32)
+    0
+}
+
+/// Stage two nonzero pulses. Reserve word 47 for a software end marker.
+@export("esp32s3_rmt_stage")
+pub fn rmt_stage(index: i32, word: u32) -> i32 needs { Mmio } {
+    if index < 0 || index >= 47 || !rmt_pulse(word) { return -1 }
+    let ready = rmt_ready()
+    if ready != 0 { return ready }
+    let address = rmt_word(index)
+    Mmio.store(address, word)
+    if Mmio.load(address) != word { return -4 }
+    rmt_ready()
+}
+
+// TRM §37.3.6, IDF v6.0.2 rmt_ll_tx_stop. STOP needs a configuration
+// update. Never touch the RAM until STOP has self-cleared and TX is idle.
+priv fn rmt_abort(polls: i32, result: i32) -> i32 needs { Mmio } {
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | RMT_STOP)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | RMT_STOP | RMT_UPDATE)
+    for _ in 0..polls {
+        if rmt_idle() { return rmt_discard(result) }
+    }
+    -5
+}
+
+/// Stop channel 0 and discard any partial frame. Leave the route at idle low.
+@export("esp32s3_rmt_stop")
+pub fn rmt_stop(polls: i32) -> i32 needs { Mmio } {
+    if polls < 1 || polls > 65535 { return -1 }
+    if !rmt_configured() { return -3 }
+    rmt_abort(polls, 0)
+}
+
+/// Send one finite sequence, with the same bounded budget for an abort.
+@export("esp32s3_rmt_send")
+pub fn rmt_send(count: i32, polls: i32) -> i32 needs { Mmio } {
+    if count < 1 || count > 47 || polls < 1 || polls > 65535 { return -1 }
+    let ready = rmt_ready()
+    if ready != 0 { return ready }
+    for index in 0..count {
+        if !rmt_pulse(Mmio.load(rmt_word(index))) { return -3 }
+    }
+
+    // TRM §37.3.4.1 and §37.4. Terminate at the exact requested length,
+    // then clear stale END and ERR events before arming a new transfer.
+    let end = rmt_word(count)
+    Mmio.store(end, 0u32)
+    if Mmio.load(end) != 0u32 || (Mmio.load(PAC_RMT_CH0STATUS) & RMT_ERRORS) != 0u32 { return -4 }
+    Mmio.store(PAC_RMT_INT_CLR, RMT_EVENTS)
+    if (Mmio.load(PAC_RMT_INT_RAW) & RMT_EVENTS) != 0u32 { return -4 }
+
+    // esp-hal 2332dba esp-hal/src/rmt.rs start_tx and IDF v6.0.2
+    // rmt_ll_tx_reset_pointer, rmt_ll_tx_start. Reset divider and address
+    // counters and synchronize before issuing the write-triggered START.
+    Mmio.store(PAC_RMT_REF_CNT_RST, PAC_RMT_REF_CNT_RST_CH0_MASK)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | PAC_RMT_MEM_RD_RST_CH0_MASK | PAC_RMT_APB_MEM_RST_CH0_MASK)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | RMT_UPDATE)
+    Mmio.store(PAC_RMT_CH0CONF0, RMT_TX | PAC_RMT_TX_START_CH0_MASK)
+    for _ in 0..polls {
+        let events = Mmio.load(PAC_RMT_INT_RAW)
+        let status = Mmio.load(PAC_RMT_CH0STATUS)
+        if (events & PAC_RMT_CH0_ERR_INT_RAW_MASK) != 0u32 || (status & RMT_ERRORS) != 0u32 {
+            return rmt_abort(polls, -4)
+        }
+        if (events & PAC_RMT_CH0_TX_END_INT_RAW_MASK) != 0u32 && (status & PAC_RMT_STATE_CH0_MASK) == 0u32 {
+            return rmt_discard(0)
+        }
+    }
+    rmt_abort(polls, -2)
+}

@@ -1,0 +1,64 @@
+namespace esp32s3_hal
+
+// IDF v6.0.2 components/soc/esp32s3/register/soc/gpio_reg.h,
+// GPIO_FUNCn_IN_SEL_CFG: indexed by signal. Select the matrix (bit 7),
+// clear inversion (bit 6) and select the pad in bits 5..0.
+priv fn matrix_input(signal: u32, pin: i32) needs { Mmio } {
+    // The S3 input matrix has 256 signal selectors (GPIO_FUNC0..255).
+    if signal > 255u32 { return }
+    let addr = PAC_GPIO_FUNC0_IN_SEL_CFG + (signal << 2u32)
+    let fields = PAC_GPIO_SIG0_IN_SEL_MASK | PAC_GPIO_FUNC0_IN_INV_SEL_MASK | PAC_GPIO_FUNC0_IN_SEL_MASK
+    Mmio.store(addr, (Mmio.load(addr) & ~fields) | PAC_GPIO_SIG0_IN_SEL_MASK | pin.to_u32())
+}
+
+// GPIO_FUNCn_OUT_SEL_CFG in the same header is indexed by pad.
+// IDF v6.0.2 esp_hal_gpio/esp32s3/include/hal/gpio_ll.h,
+// gpio_ll_set_output_enable_ctrl: OEN_SEL=0 lets the peripheral drive OE.
+// Replace data and OE together, with neither polarity inverted.
+priv const MATRIX_OUTPUT_FIELDS: u32 = PAC_GPIO_FUNC0_OEN_INV_SEL_MASK | PAC_GPIO_FUNC0_OEN_SEL_MASK
+    | PAC_GPIO_FUNC0_OUT_INV_SEL_MASK | PAC_GPIO_FUNC0_OUT_SEL_MASK
+
+priv fn matrix_output(pin: i32, signal: u32) needs { Mmio } {
+    let addr = PAC_GPIO_FUNC0_OUT_SEL_CFG + gpio_word_offset(pin)
+    Mmio.store(addr, (Mmio.load(addr) & ~MATRIX_OUTPUT_FIELDS) | signal)
+}
+
+// IDF v6.0.2 components/soc/esp32s3/include/soc/gpio_sig_map.h and
+// esp_hal_i2c/esp32s3/i2c_periph.c: I2CEXT1_SCL=91, SDA=92 both ways.
+@export("esp32s3_i2c_route")
+pub fn i2c_route(scl: i32, sda: i32) -> i32 needs { Mmio } {
+    if scl == sda || !gpio_can_init(scl) || !gpio_can_init(sda) { return -1 }
+    i2c_connect(scl, sda)
+}
+
+/// Use only after claiming both open-drain pads and releasing alternate functions.
+@export("esp32s3_i2c_route_claimed")
+pub fn i2c_route_claimed(scl: i32, sda: i32) -> i32 needs { Mmio } {
+    if scl == sda || !i2c_claimed_pad(scl) || !i2c_claimed_pad(sda) { return -1 }
+    i2c_connect(scl, sda)
+}
+
+priv fn i2c_connect(scl: i32, sda: i32) -> i32 needs { Mmio } {
+    matrix_input(91u32, scl)
+    matrix_input(92u32, sda)
+    matrix_output(scl, 91u32)
+    matrix_output(sda, 92u32)
+    0
+}
+
+// IDF v6.0.2 components/soc/esp32s3/include/soc/gpio_sig_map.h and
+// esp_hal_gpspi/esp32s3/spi_periph.c: SPI2 master, FSPIQ input,
+// FSPICLK, FSPID and FSPICS0 outputs. Hand off idle-high CS last.
+@export("esp32s3_spi_route")
+pub fn spi_route(sclk: i32, mosi: i32, miso: i32, cs: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(sclk) || !gpio_can_init(mosi) ||
+        !gpio_can_init(miso) || !gpio_can_init(cs) { return -1 }
+    if sclk == mosi || sclk == miso || sclk == cs ||
+        mosi == miso || mosi == cs || miso == cs { return -1 }
+
+    matrix_input(102u32, miso)
+    matrix_output(sclk, 101u32)
+    matrix_output(mosi, 103u32)
+    matrix_output(cs, 110u32)
+    0
+}

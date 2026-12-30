@@ -1,0 +1,70 @@
+namespace services
+
+extern service Heap {
+    fn base() -> u32 = "esp_alloc_region"
+    fn init(base: u32, bytes: u32) -> i32 = "esp_alloc_init"
+    fn take(base: u32, bytes: u32, align: u32) -> u32 = "esp_alloc_take"
+    fn release(base: u32, ptr: u32) -> i32 = "esp_alloc_release"
+}
+
+extern service Tasks {
+    fn init(base: u32) -> i32 = "esp_rtos_init"
+    fn spawn(base: u32, id: i32) -> i32 = "esp_rtos_spawn"
+    fn dispatch(base: u32, now: u32) -> i32 = "esp_rtos_next"
+    fn pause(base: u32, id: i32) -> i32 = "esp_rtos_yield"
+    fn sleep(base: u32, id: i32, now: u32, delay: u32) -> i32 = "esp_rtos_sleep"
+    fn finish(base: u32, id: i32) -> i32 = "esp_rtos_exit"
+}
+
+extern service Console {
+    fn word(value: u32, count: i32, polls: i32) -> i32 = "esp_println_word"
+    fn decimal(value: i32, polls: i32) -> i32 = "esp_println_decimal"
+    fn hex(value: u32, polls: i32) -> i32 = "esp_println_hex"
+    fn end(polls: i32) -> i32 = "esp_println_end"
+}
+
+priv fn valid_slot(base: u32, ptr: u32) -> bool {
+    ptr != 0 && (ptr & 15u32) == 0 && ptr >= base && ptr - base <= 4096u32 - 128u32
+}
+
+@c_fn("blood_main", signal_safe: true)
+pub fn boot() -> i32 needs { Heap, Tasks, Console } {
+    let arena = Heap.base()
+    if Heap.init(arena, 4096u32) != 0 { return -1 }
+    let table = Heap.take(arena, 128u32, 16u32)
+    let buffer = Heap.take(arena, 128u32, 16u32)
+    if !valid_slot(arena, table) || !valid_slot(arena, buffer) { return -2 }
+    let gap = if table < buffer { buffer - table } else { table - buffer }
+    if gap < 128u32 { return -3 }
+
+    if Tasks.init(table) != 0 || Tasks.spawn(table, 1) != 0 || Tasks.spawn(table, 2) != 0 { return -4 }
+    let start = 0xfffffffeu32
+    let wake = std.u32.wrapping_add(start, 3u32)
+    if Tasks.dispatch(table, start) != 1 || Tasks.sleep(table, 1, start, 3u32) != 0 { return -5 }
+
+    // A first-fit reuse must leave the sleeping task and its wake deadline intact.
+    if Heap.release(arena, buffer) != 0 || Heap.take(arena, 128u32, 16u32) != buffer { return -6 }
+    let active = Tasks.dispatch(table, 0xffffffffu32)
+    if active != 2 || Tasks.pause(table, active) != 0 { return -7 }
+    if Tasks.dispatch(table, 0u32) != 2 || Tasks.pause(table, 2) != 0 { return -8 }
+    if Tasks.dispatch(table, wake) != 1 || Tasks.finish(table, 1) != 0 { return -9 }
+    if Tasks.dispatch(table, wake) != 2 || Tasks.finish(table, 2) != 0 { return -10 }
+    if Tasks.dispatch(table, 2u32) != 0 { return -11 }
+    if Heap.release(arena, buffer) != 0 || Heap.release(arena, table) != 0 { return -12 }
+
+    // Little-endian words spell "TASK <id> WAKE <tick> OK".
+    if Console.word(0x4b534154u32, 4, 65535) != 0 || Console.word(32u32, 1, 65535) != 0 { return -13 }
+    if Console.decimal(active, 65535) != 0 || Console.word(0x4b415720u32, 4, 65535) != 0 { return -14 }
+    if Console.word(0x2045u32, 2, 65535) != 0 || Console.hex(wake, 65535) != 0 { return -15 }
+    if Console.word(0x4b4f20u32, 3, 65535) != 0 { return -16 }
+    Console.end(65535)
+}
+
+extern service Roots {
+    @c_symbol("blood_main") fn boot() -> std.ffi.CFn<fn() -> i32>
+}
+
+@export("services_anchor")
+pub fn anchor() -> u64 needs { Roots } {
+    Roots.boot().raw()
+}

@@ -1,0 +1,16 @@
+namespace crash
+
+@c_fn("blood_main", signal_safe: true)
+pub fn boot() -> i32 {
+    assert false
+    0
+}
+
+extern service Roots {
+    @c_symbol("blood_main") fn boot() -> std.ffi.CFn<fn() -> i32>
+}
+
+@export("crash_anchor")
+pub fn anchor() -> u64 needs { Roots } {
+    Roots.boot().raw()
+}

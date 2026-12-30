@@ -1,0 +1,13 @@
+Package {
+    name: "esp_alloc"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "esp_alloc_init",
+            "esp_alloc_take",
+            "esp_alloc_release",
+            "esp_blood_load32",
+            "esp_blood_store32",
+        ]
+    }
+}

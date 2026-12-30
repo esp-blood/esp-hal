@@ -1,0 +1,124 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 §§28.6–28.9, 28.11, 28.14. TX master and RX
+// slave share BCLK and WS. The RX data line stays external. RX_STOP_MODE
+// 1 ends reception at successful DMA EOF before the finite TX finishes.
+priv const RX_CLOCK_DIV: u32 = PAC_I2S0_BASE + 0x38u32
+priv const RX_FRAME: u32 = PAC_I2S0_BASE + 0x28u32
+priv const RX_CHANNELS: u32 = PAC_I2S0_BASE + 0x50u32
+priv const RX_EOF: u32 = PAC_I2S0_BASE + 0x64u32
+priv const RX_CONF: u32 = 0x8b208u32
+priv const TX_SHARED: u32 = I2S_CONF | 0x08000000u32
+priv const RX_UPDATE: u32 = 0x100u32
+priv const RX_EVENTS: u32 = 5u32
+
+// IDF v6.0.2 i2s_ll_rx_set_raw_clk_div and esp-hal 2332dba
+// i2s/master/low_level/v2.rs. Match the TX divider without changing
+// the shared MCLK source. RX_CONF1 omits TX-only BCK_NO_DLY.
+priv fn i2s_sync_level(polls: i32) -> i32 needs { Mmio } {
+    Mmio.store(PAC_I2S0_RX_CLKM_CONF, 0x04000002u32)
+    Mmio.store(RX_CLOCK_DIV, 0x200u32)
+    Mmio.store(RX_CLOCK_DIV, 0x08000200u32)
+    Mmio.store(RX_CLOCK_DIV, 0x0800020fu32)
+    Mmio.store(RX_CLOCK_DIV, 0x0800080fu32)
+    Mmio.store(RX_CLOCK_DIV, 0x080c080fu32)
+    Mmio.store(PAC_I2S0_RX_CLKM_CONF, 0x04000009u32)
+    Mmio.store(RX_FRAME, I2S_FRAME & 0x3fffffffu32)
+    Mmio.store(RX_CHANNELS, 0x10003u32)
+    // IDF v6.0.2 i2s_common.c passes a byte count to rx_set_eof_num.
+    // Require that exact length at writeback before reading any sample.
+    Mmio.store(RX_EOF, 3584u32)
+    Mmio.store(PAC_I2S0_RX_CONF, RX_CONF | 3u32)
+    Mmio.store(PAC_I2S0_TX_CONF, TX_SHARED | 3u32)
+    Mmio.store(PAC_I2S0_INT_CLR, RX_EVENTS | I2S_EVENTS)
+    Mmio.store(PAC_I2S0_TX_CONF, TX_SHARED | PAC_I2S0_TX_UPDATE_MASK)
+    Mmio.store(PAC_I2S0_RX_CONF, RX_CONF | RX_UPDATE)
+    for _ in 0..polls {
+        if Mmio.load(PAC_I2S0_TX_CONF) == TX_SHARED && Mmio.load(PAC_I2S0_RX_CONF) == RX_CONF { return 0 }
+    }
+    -2
+}
+
+priv fn i2s_wait_level(desc: u32, polls: i32) -> i32 needs { Mmio } {
+    for _ in 0..polls {
+        let tx = Mmio.load(PAC_GDMA_OUT_INT_RAW_CH0)
+        let rx = Mmio.load(PAC_GDMA_IN_INT_RAW_CH0)
+        let events = Mmio.load(PAC_I2S0_INT_RAW)
+        if dma_fault(tx, rx) || (events & 12u32) != 0 { return -4 }
+        // esp-hal 2332dba i2s/master/mod.rs I2sRxDmaTransfer::is_done
+        // accepts EOF on the last descriptor independently of RX_DONE.
+        // TRM §3.8. Match both descriptor addresses and their writebacks.
+        if (tx & PAC_GDMA_OUT_TOTAL_EOF_CH0_INT_RAW_MASK) != 0 &&
+            (rx & PAC_GDMA_IN_SUC_EOF_CH0_INT_RAW_MASK) != 0 &&
+            (events & PAC_I2S0_TX_DONE_INT_RAW_MASK) != 0 && dma_idle() && i2s_idle() {
+            if Mmio.load(PAC_GDMA_IN_SUC_EOF_DES_ADDR_CH0) != std.u32.wrapping_add(desc, 12u32) ||
+                Mmio.load(PAC_GDMA_OUT_EOF_DES_ADDR_CH0) != desc || !dma_writeback_ok(desc, 3584u32) ||
+                (Mmio.load(PAC_I2S0_INT_RAW) & 12u32) != 0 { return -4 }
+            return 0
+        }
+    }
+    -2
+}
+
+// The signed right slot occupies the high half of a little-endian stereo
+// frame. Flip its sign bit for unsigned comparisons. Drop the first 24 ms,
+// then measure 512 frames. A constant DC offset yields zero.
+priv fn right_span(scratch: u32) -> i32 needs { Mmio } {
+    let lo = 65535u32
+    let hi = 0u32
+    for i in 384i32..896i32 {
+        let address = std.u32.wrapping_add(scratch, i.to_u32() << 2u32)
+        let value = (Mmio.load(address) >> 16u32) ^ 0x8000u32
+        if value < lo { lo = value }
+        if value > hi { hi = value }
+    }
+    (std.u32.wrapping_sub(hi, lo) & 0xffffu32).to_i32()
+}
+
+/// One explicit duplex measurement. Reserve two aligned 4092-byte internal
+/// DRAM regions, GDMA pair 0 and I2S0. Initialize and route TX first.
+@export("esp32s3_i2s_level")
+pub fn i2s_level(din: i32, src: u32, scratch: u32, polls: i32) -> i32 needs { Mmio } {
+    if !i2s_pin(din) || !dma_region(scratch, 4092u32) || !dma_region(src, 4092u32) { return -1 }
+    if dma_overlap(src, src + 4092u32, scratch, scratch + 4092u32) { return -1 }
+    let desc = scratch + 4068u32
+    let valid = dma_validate_pair(src, scratch, 4068u32, desc, polls)
+    if valid != 0 { return valid }
+    if !i2s_ready() || (Mmio.load(PAC_I2S0_RX_CONF) & (PAC_I2S0_RX_START_MASK | RX_UPDATE)) != 0 { return -3 }
+    // IDF v6.0.2 gpio_sig_map.h I2S0I_SD_IN_IDX. Caller owns the input.
+    matrix_input(25u32, din)
+    let sync = i2s_sync_level(polls)
+    if sync != 0 {
+        Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF)
+        return sync
+    }
+
+    // TRM §§3.4–3.8, 28.11. Arm RX before starting the master.
+    dma_prepare_pair(src, scratch, 4068u32, desc)
+    let tx = desc & PAC_GDMA_OUTLINK_ADDR_CH0_MASK
+    let rx = (desc + 12u32) & PAC_GDMA_INLINK_ADDR_CH0_MASK
+    Mmio.store(PAC_GDMA_OUT_PERI_SEL_CH0, 3u32)
+    Mmio.store(PAC_GDMA_IN_PERI_SEL_CH0, 3u32)
+    Mmio.store(DMA_TX_LINK, tx)
+    Mmio.store(DMA_RX_LINK, rx)
+    Mmio.store(DMA_RX_LINK, rx | PAC_GDMA_INLINK_START_CH0_MASK)
+    Mmio.store(DMA_TX_LINK, tx | PAC_GDMA_OUTLINK_START_CH0_MASK)
+    Mmio.store(PAC_I2S0_RX_CONF, RX_CONF | PAC_I2S0_RX_START_MASK)
+    Mmio.store(PAC_I2S0_TX_CONF, TX_SHARED | PAC_I2S0_TX_START_MASK)
+    let result = i2s_wait_level(desc, polls)
+    Mmio.store(PAC_I2S0_RX_CONF, RX_CONF)
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF)
+    if result == 0 { dma_detach() }
+    else if dma_abort(tx, rx, polls, result) == -5 { return -5 }
+
+    // Wipe all sample storage after both links have parked. Never forge
+    // ownership on failed descriptors. A stuck DMA requires platform reset.
+    Mmio.store(PAC_I2S0_RX_CONF, RX_CONF | 3u32)
+    Mmio.store(PAC_I2S0_RX_CLKM_CONF, 2u32)
+    let value = if result == 0 { right_span(scratch) } else { result }
+    for i in 0i32..1017i32 {
+        Mmio.store(std.u32.wrapping_add(scratch, i.to_u32() << 2u32), 0u32)
+    }
+    if !i2s_idle() { return -5 }
+    value
+}

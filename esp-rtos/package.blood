@@ -1,0 +1,18 @@
+Package {
+    name: "esp_rtos"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "esp_rtos_init",
+            "esp_rtos_spawn",
+            "esp_rtos_next",
+            "esp_rtos_yield",
+            "esp_rtos_sleep",
+            "esp_rtos_wake",
+            "esp_rtos_cancel",
+            "esp_rtos_exit",
+            "esp_blood_load32",
+            "esp_blood_store32",
+        ]
+    }
+}

@@ -1,0 +1,149 @@
+namespace esp_rtos
+
+pub extern service Mmio {
+    priv fn load(address: u32) -> u32 = "esp_blood_load32"
+    priv fn store(address: u32, value: u32) = "esp_blood_store32"
+}
+
+// Four header words (format tag, previous ID, clock seen, last tick),
+// followed by eight pairs of state and wake deadline. Task IDs are 1..8.
+priv const FORMAT: u32 = 0x52544f01u32
+priv const EMPTY: u32 = 0u32
+priv const READY: u32 = 1u32
+priv const RUNNING: u32 = 2u32
+priv const SLEEPING: u32 = 3u32
+priv const HALF: u32 = 0x80000000u32
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/include/soc/soc.h,
+// SOC_DRAM_LOW and SOC_DRAM_HIGH. The caller must own all 80 bytes.
+priv fn valid_table_address(base: u32) -> bool {
+    base >= 0x3fc88000u32 && base <= 0x3fd00000u32 - 80u32 && (base & 3u32) == 0
+}
+
+// Address helpers are called only with a checked table and a bounded index.
+priv fn word(base: u32, offset: u32) -> u32 {
+    std.u32.wrapping_add(base, offset)
+}
+
+priv fn slot(base: u32, id: u32) -> u32 {
+    word(base, std.u32.wrapping_add(8u32, id << 3u32))
+}
+
+priv fn validate(base: u32) -> i32 needs { Mmio } {
+    if !valid_table_address(base) { return -1 }
+    if Mmio.load(base) != FORMAT { return -2 }
+    let cursor = Mmio.load(word(base, 4u32))
+    let seen = Mmio.load(word(base, 8u32))
+    if cursor > 8 || seen > 1 || (seen == 0 && cursor != 0) { return -2 }
+    for id in 1u32..9u32 {
+        let state = Mmio.load(slot(base, id))
+        if state > SLEEPING || (state == RUNNING && id != cursor) { return -2 }
+    }
+    0
+}
+
+priv fn due(now: u32, deadline: u32) -> bool {
+    std.u32.wrapping_sub(now, deadline) < HALF
+}
+
+// Process every expired sleeper before advancing the tick reference.
+// Between two samples the source may advance by at most 2^31 - 1 ticks.
+priv fn advance(base: u32, now: u32) -> i32 needs { Mmio } {
+    if Mmio.load(word(base, 8u32)) != 0 && !due(now, Mmio.load(word(base, 12u32))) { return -4 }
+    for id in 1u32..9u32 {
+        let addr = slot(base, id)
+        if Mmio.load(addr) == SLEEPING && due(now, Mmio.load(word(addr, 4u32))) {
+            Mmio.store(addr, READY)
+        }
+    }
+    Mmio.store(word(base, 8u32), 1u32)
+    Mmio.store(word(base, 12u32), now)
+    0
+}
+
+@export("esp_rtos_init")
+pub fn init(base: u32) -> i32 needs { Mmio } {
+    if !valid_table_address(base) { return -1 }
+    for i in 1u32..20u32 { Mmio.store(word(base, i << 2u32), 0u32) }
+    Mmio.store(base, FORMAT)
+    0
+}
+
+@export("esp_rtos_next")
+pub fn dispatch(base: u32, now: u32) -> i32 needs { Mmio } {
+    let result = validate(base)
+    if result != 0 { return result }
+    let cursor = Mmio.load(word(base, 4u32))
+    if cursor != 0 && Mmio.load(slot(base, cursor)) == RUNNING { return -3 }
+    let tick = advance(base, now)
+    if tick != 0 { return tick }
+    for i in 0u32..8u32 {
+        let id = (std.u32.wrapping_add(cursor, i) & 7u32) + 1u32
+        let addr = slot(base, id)
+        if Mmio.load(addr) == READY {
+            Mmio.store(word(base, 4u32), id)
+            Mmio.store(addr, RUNNING)
+            return id.to_i32()
+        }
+    }
+    0
+}
+
+priv fn task(base: u32, id: i32) -> i32 needs { Mmio } {
+    if id < 1 || id > 8 { return -1 }
+    validate(base)
+}
+
+priv fn transition(base: u32, id: i32, origin: u32, target: u32) -> i32 needs { Mmio } {
+    let result = task(base, id)
+    if result != 0 { return result }
+    let addr = slot(base, id.to_u32())
+    if Mmio.load(addr) != origin { return -3 }
+    Mmio.store(addr, target)
+    0
+}
+
+@export("esp_rtos_spawn")
+pub fn spawn(base: u32, id: i32) -> i32 needs { Mmio } {
+    transition(base, id, EMPTY, READY)
+}
+
+@export("esp_rtos_yield")
+pub fn relinquish(base: u32, id: i32) -> i32 needs { Mmio } {
+    transition(base, id, RUNNING, READY)
+}
+
+@export("esp_rtos_wake")
+pub fn wake(base: u32, id: i32) -> i32 needs { Mmio } {
+    transition(base, id, SLEEPING, READY)
+}
+
+@export("esp_rtos_exit")
+pub fn finish(base: u32, id: i32) -> i32 needs { Mmio } {
+    transition(base, id, RUNNING, EMPTY)
+}
+
+@export("esp_rtos_cancel")
+pub fn cancel(base: u32, id: i32) -> i32 needs { Mmio } {
+    let result = task(base, id)
+    if result != 0 { return result }
+    let addr = slot(base, id.to_u32())
+    let state = Mmio.load(addr)
+    if state != READY && state != SLEEPING { return -3 }
+    Mmio.store(addr, EMPTY)
+    0
+}
+
+@export("esp_rtos_sleep")
+pub fn sleep(base: u32, id: i32, now: u32, delay: u32) -> i32 needs { Mmio } {
+    if delay == 0 || delay >= HALF { return -1 }
+    let result = task(base, id)
+    if result != 0 { return result }
+    let addr = slot(base, id.to_u32())
+    if Mmio.load(addr) != RUNNING { return -3 }
+    let tick = advance(base, now)
+    if tick != 0 { return tick }
+    Mmio.store(word(addr, 4u32), std.u32.wrapping_add(now, delay))
+    Mmio.store(addr, SLEEPING)
+    0
+}

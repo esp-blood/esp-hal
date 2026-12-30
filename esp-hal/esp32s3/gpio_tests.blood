@@ -1,0 +1,18 @@
+namespace esp32s3_hal
+
+test "exclude holes and all memory pins before selecting a register" {
+    assert !allowed(-1)
+    assert allowed(0) && allowed(21)
+    assert !allowed(22) && !allowed(25)
+    assert !allowed(26) && !allowed(32)
+    assert !allowed(33) && !allowed(37)
+    assert allowed(38) && allowed(46) && allowed(48)
+    assert !allowed(49)
+}
+
+test "bit indices are local to each bank" {
+    assert mask(0) == 1u32
+    assert mask(21) == 0x00200000u32
+    assert mask(38) == 0x40u32
+    assert mask(48) == 0x00010000u32
+}

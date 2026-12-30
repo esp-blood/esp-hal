@@ -1,0 +1,28 @@
+namespace esp32s3_hal
+
+test "initialization leaves strap, clock, USB, JTAG and console pads alone" {
+    assert gpio_can_init(1) && gpio_can_init(38)
+    assert !gpio_can_init(0) && !gpio_can_init(3)
+    assert !gpio_can_init(15) && !gpio_can_init(16)
+    assert !gpio_can_init(19) && !gpio_can_init(20)
+    assert !gpio_can_init(39) && !gpio_can_init(44)
+    assert !gpio_can_init(45) && !gpio_can_init(46)
+    assert !gpio_can_init(47) && !gpio_can_init(48)
+}
+
+test "changing modes clears stale input and pull fields and preserves other fields" {
+    let input = gpio_mux_config(0x8c7fu32, .Input, 1)
+    assert input == 0x9f7fu32
+    let driven = gpio_mux_config(input, .PushPull, 0)
+    assert driven == 0x9c7fu32
+    assert gpio_mux_config(driven, .OpenDrain, 2) == 0x9effu32
+}
+
+test "opt-in pads are disjoint from the default list" {
+    for pin in 0i32..49i32 {
+        let extra = pin == 15 || pin == 16 || pin == 39 || pin == 40 || pin == 41
+            || pin == 42 || pin == 45 || pin == 47 || pin == 48
+        assert gpio_extended_pad(pin) == extra
+        if extra { assert !gpio_can_init(pin) && allowed(pin) }
+    }
+}

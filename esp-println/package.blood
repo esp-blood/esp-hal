@@ -1,0 +1,14 @@
+Package {
+    name: "esp_println"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "esp_println_word",
+            "esp_println_decimal",
+            "esp_println_hex",
+            "esp_println_end",
+            "esp32s3_uart_write",
+            "esp32s3_uart_flush",
+        ]
+    }
+}

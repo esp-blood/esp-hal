@@ -1,0 +1,111 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,uart_reg}.h.
+// STATUS has ten-bit FIFO counts. INT_RAW and INT_CLR share parity, frame,
+// overflow, break and glitch bits 2, 3, 4, 7 and 11. ID.REG_UPDATE is bit 31.
+priv const UART_TX_COUNT: u32 = PAC_UART0_TXFIFO_CNT_MASK
+priv const UART_RX_ERRORS: u32 = 0x89cu32
+priv const UART_UPDATE: u32 = PAC_UART0_REG_UPDATE_MASK
+
+priv fn uart_valid_budget(polls: i32) -> bool {
+    polls > 0 && polls <= 65535
+}
+
+/// Enqueue one byte on an already configured UART0. No pin or clock changes.
+@export("esp32s3_uart_write")
+pub fn uart_write(value: i32, polls: i32) -> i32 needs { Mmio } {
+    if value < 0 || value > 255 || !uart_valid_budget(polls) { return -1 }
+    // ESP-IDF v6.0.2 soc/esp32s3/include/soc/soc_caps.h, SOC_UART_FIFO_LEN,
+    // and esp_hal_uart/esp32s3/include/hal/uart_ll.h, uart_ll_write_txfifo.
+    // A full-width write avoids consuming RX data through a read-modify-write.
+    for _ in 0..polls {
+        if (Mmio.load(PAC_UART0_STATUS) & UART_TX_COUNT) < (128u32 << 16u32) {
+            Mmio.store(PAC_UART0_FIFO, value.to_u32())
+            return 0
+        }
+    }
+    -2
+}
+
+/// Wait until both the FIFO and the transmitter are idle.
+@export("esp32s3_uart_flush")
+pub fn uart_flush(polls: i32) -> i32 needs { Mmio } {
+    if !uart_valid_budget(polls) { return -1 }
+    // ESP-IDF v6.0.2 esp_hal_uart/esp32s3/include/hal/uart_ll.h,
+    // uart_ll_is_tx_idle checks TXFIFO_CNT followed by FSM_STATUS.ST_UTX_OUT.
+    for _ in 0..polls {
+        if (Mmio.load(PAC_UART0_STATUS) & UART_TX_COUNT) == 0u32 {
+            if (Mmio.load(PAC_UART0_FSM_STATUS) & 0xf0u32) == 0u32 { return 0 }
+        }
+    }
+    -2
+}
+
+/// Return one RX byte or a negative status. Keep faults latched until init.
+@export("esp32s3_uart_read")
+pub fn uart_read(polls: i32) -> i32 needs { Mmio } {
+    if !uart_valid_budget(polls) { return -1 }
+    // ESP-IDF v6.0.2 uart_reg.h, STATUS.RXFIFO_CNT and FIFO.RXFIFO_RD_BYTE.
+    // Recheck INT_RAW after the destructive read to reject a late line fault.
+    for _ in 0..polls {
+        let count = Mmio.load(PAC_UART0_STATUS) & 0x3ffu32
+        if (Mmio.load(PAC_UART0_INT_RAW) & UART_RX_ERRORS) != 0u32 { return -4 }
+        if count != 0u32 {
+            let value = Mmio.load(PAC_UART0_FIFO) & 255u32
+            if (Mmio.load(PAC_UART0_INT_RAW) & UART_RX_ERRORS) != 0u32 { return -4 }
+            return value.to_i32()
+        }
+    }
+    -2
+}
+
+// esp-rs/esp-hal@2332dba esp-hal/src/uart/low_level/v1.rs,
+// enable_register_sync and sync_regs. Clear HIGH_SPEED before requesting
+// each explicit synchronization. Preserve the low 30 UART_ID bits.
+priv fn uart_sync(id: u32, polls: i32) -> bool needs { Mmio } {
+    Mmio.store(PAC_UART0_ID, id | UART_UPDATE)
+    for _ in 0..polls {
+        if (Mmio.load(PAC_UART0_ID) & UART_UPDATE) == 0u32 { return true }
+    }
+    false
+}
+
+/// Reconfigure an idle, clocked UART0 for 115200 8N1 and discard pending RX.
+@export("esp32s3_uart_init")
+pub fn uart_init(polls: i32) -> i32 needs { Mmio } {
+    if !uart_valid_budget(polls) { return -1 }
+    if (Mmio.load(PAC_UART0_STATUS) & UART_TX_COUNT) != 0u32 { return -3 }
+    if (Mmio.load(PAC_UART0_FSM_STATUS) & 255u32) != 0u32 { return -3 }
+    let current = Mmio.load(PAC_UART0_ID)
+    if (current & UART_UPDATE) != 0u32 { return -3 }
+    let id = current & 0x3fffffffu32
+    Mmio.store(PAC_UART0_INT_ENA, 0u32)
+    Mmio.store(PAC_UART0_ID, id)
+
+    // ESP-IDF v6.0.2 soc/esp32s3/include/soc/clk_tree_defs.h, uart_reg.h
+    // CLK_CONF and CLKDIV, uart_ll.h _uart_ll_set_baudrate. XTAL selector 3,
+    // 40 MHz, predivider 1, floor(40000000 * 16 / 115200) = 347 * 16 + 3.
+    // ESP32-S3 TRM v1.8 section 26.5.1.2, Table 26.5-2. Keep TX_SCLK_EN
+    // clear while writing the static TX_IDLE_NUM field.
+    Mmio.store(PAC_UART0_CLK_CONF, 0x02700000u32)
+    Mmio.store(PAC_UART0_CLKDIV, (3u32 << 20u32) | 347u32)
+
+    // ESP-IDF v6.0.2 uart_reg.h FLOW_CONF, RS485_CONF, IDLE_CONF, CONF1.
+    // Disable flow control and extra idle bits. Keep overflow detection on.
+    Mmio.store(PAC_UART0_FLOW_CONF, 0u32)
+    Mmio.store(PAC_UART0_RS485_CONF, 0u32)
+    Mmio.store(PAC_UART0_IDLE_CONF, 0u32)
+    Mmio.store(PAC_UART0_CLK_CONF, 0x03700000u32)
+    Mmio.store(PAC_UART0_CONF1, Mmio.load(PAC_UART0_CONF1) & ~0x00500000u32)
+
+    // ESP-IDF v6.0.2 esp_hal_uart/include/hal/uart_types.h and uart_reg.h
+    // CONF0. Set MEM_CLK_EN and ERR_WR_MASK, one stop bit and eight data bits.
+    // Synchronize each edge of RXFIFO_RST before clearing the RX fault flags.
+    let frame = 0x1400001cu32
+    Mmio.store(PAC_UART0_CONF0, frame | (1u32 << 17u32))
+    if !uart_sync(id, polls) { return -2 }
+    Mmio.store(PAC_UART0_CONF0, frame)
+    if !uart_sync(id, polls) { return -2 }
+    Mmio.store(PAC_UART0_INT_CLR, UART_RX_ERRORS)
+    0
+}

@@ -1,0 +1,86 @@
+namespace esp32s3_hal
+
+// IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,timer_group_reg}.h
+// DR_REG_TIMERGROUP1_BASE + TIMG_T1* offsets. The caller reserves TIMG1/T1.
+// T1 divider reset is tn_divcnt_rst in the sibling timer_group_struct.h, bit 12.
+priv const TIMER_DIV_RESET: u32 = 0x1000u32
+
+// IDF v6.0.2 components/esp_hal_timg/esp32s3/include/hal/timer_ll.h,
+// timer_ll_set_clock_prescale uses zero for divisor 65536.
+priv fn timer_prescale(divider: i32) -> u32 {
+    (divider.to_u32() << 13u32) & PAC_TIMG1_T1_DIVIDER_MASK
+}
+
+/// Start an idle channel at zero with APB clock divided by 2..65536.
+@export("esp32s3_timer_start")
+pub fn timer_start(divider: i32) -> i32 needs { Mmio } {
+    if divider < 2 || divider > 65536 { return -1 }
+    let old = Mmio.load(PAC_TIMG1_T1CONFIG)
+    if (old & (PAC_TIMG1_T1_EN_MASK | PAC_TIMG1_T1_ALARM_EN_MASK)) != 0 { return -3 }
+    if (Mmio.load(PAC_TIMG1_INT_ENA_TIMERS) & PAC_TIMG1_T1_INT_ENA_MASK) != 0 { return -3 }
+    if (Mmio.load(PAC_TIMG1_INT_RAW_TIMERS) & PAC_TIMG1_T1_INT_RAW_MASK) != 0 { return -3 }
+    if (Mmio.load(PAC_TIMG1_T1UPDATE) & PAC_TIMG1_T1_UPDATE_MASK) != 0 { return -3 }
+
+    // The idle check excluded ALARM_EN. Preserve reserved bits 11 and 8:0.
+    let fields = PAC_TIMG1_T1_USE_XTAL_MASK | PAC_TIMG1_T1_AUTORELOAD_MASK
+        | PAC_TIMG1_T1_DIVIDER_MASK | TIMER_DIV_RESET
+    let config = (old & ~fields) | PAC_TIMG1_T1_INCREASE_MASK | timer_prescale(divider)
+    Mmio.store(PAC_TIMG1_T1CONFIG, config)
+    Mmio.store(PAC_TIMG1_T1CONFIG, config | TIMER_DIV_RESET)
+    Mmio.store(PAC_TIMG1_T1LOADHI, 0u32)
+    Mmio.store(PAC_TIMG1_T1LOADLO, 0u32)
+    Mmio.store(PAC_TIMG1_T1LOAD, 1u32)
+    Mmio.store(PAC_TIMG1_T1CONFIG, config | PAC_TIMG1_T1_EN_MASK)
+    0
+}
+
+// IDF timer_ll_trigger_soft_capture waits for UPDATE to self-clear across
+// clock domains. Limit polling reads and avoid overlapping a prior request.
+priv fn timer_snapshot(budget: i32) -> i32 needs { Mmio } {
+    if budget < 1 || budget > 65535 { return -1 }
+    if (Mmio.load(PAC_TIMG1_T1UPDATE) & PAC_TIMG1_T1_UPDATE_MASK) != 0 { return -3 }
+    Mmio.store(PAC_TIMG1_T1UPDATE, PAC_TIMG1_T1_UPDATE_MASK)
+    for _ in 0..budget {
+        if (Mmio.load(PAC_TIMG1_T1UPDATE) & PAC_TIMG1_T1_UPDATE_MASK) == 0 { return 0 }
+    }
+    -2
+}
+
+/// Latch both words. Read them only after success, before the next capture.
+@export("esp32s3_timer_capture")
+pub fn timer_capture(budget: i32) -> i32 needs { Mmio } {
+    timer_snapshot(budget)
+}
+
+@export("esp32s3_timer_low")
+pub fn timer_low() -> u32 needs { Mmio } {
+    Mmio.load(PAC_TIMG1_T1LO)
+}
+
+@export("esp32s3_timer_high")
+pub fn timer_high() -> u32 needs { Mmio } {
+    // TIMG_T1_HI is 22 bits, the upper part of a 54-bit count.
+    Mmio.load(PAC_TIMG1_T1HI) & PAC_TIMG1_T1_HI_MASK
+}
+
+priv fn timer_delta(now: u32, since: u32) -> u32 {
+    std.u32.wrapping_sub(now, since)
+}
+
+/// Poll once. The caller must sample within one low-word period of since.
+@export("esp32s3_timer_elapsed")
+pub fn timer_elapsed(since: u32, ticks: u32, budget: i32) -> i32 needs { Mmio } {
+    let status = timer_snapshot(budget)
+    if status != 0 { return status }
+    if timer_delta(Mmio.load(PAC_TIMG1_T1LO), since) >= ticks { 1 } else { 0 }
+}
+
+@export("esp32s3_timer_stop")
+pub fn timer_stop() -> i32 needs { Mmio } {
+    let config = Mmio.load(PAC_TIMG1_T1CONFIG)
+    if (config & PAC_TIMG1_T1_ALARM_EN_MASK) != 0 { return -3 }
+    if (config & PAC_TIMG1_T1_EN_MASK) != 0 {
+        Mmio.store(PAC_TIMG1_T1CONFIG, config & ~(PAC_TIMG1_T1_EN_MASK | TIMER_DIV_RESET))
+    }
+    0
+}

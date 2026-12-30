@@ -1,0 +1,25 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/system_reg.h.
+// I2C_EXT0 uses bit 7 for both its clock gate and reset.
+@export("esp32s3_i2c0_enable")
+pub fn i2c0_enable() -> i32 needs { Mmio } {
+    gates_enable(PAC_SYSTEM_I2C_EXT0_CLK_EN_MASK)
+}
+
+priv fn i2c_claimed_pad(pin: i32) -> bool {
+    gpio_can_init(pin) || gpio_extended_pad(pin)
+}
+
+// ESP32-S3 TRM v1.8 p. 486 and ESP-IDF v6.0.2 esp32s3 gpio_sig_map.h.
+// I2CEXT0 uses SCL 89 and SDA 90 in both directions. Prepare both pads
+// for released open-drain operation before handing control to the bus.
+@export("esp32s3_i2c0_route")
+pub fn i2c0_route(scl: i32, sda: i32) -> i32 needs { Mmio } {
+    if scl == sda || !i2c_claimed_pad(scl) || !i2c_claimed_pad(sda) { return -1 }
+    matrix_input(89u32, scl)
+    matrix_input(90u32, sda)
+    matrix_output(scl, 89u32)
+    matrix_output(sda, 90u32)
+    0
+}

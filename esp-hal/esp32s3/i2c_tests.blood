@@ -1,0 +1,19 @@
+namespace esp32s3_hal
+
+test "I2C register transfers reject reserved addresses and oversized polls" {
+    assert !i2c_valid(7, 0, 1)
+    assert i2c_valid(8, 0, 1)
+    assert i2c_valid(119, 255, 65535)
+    assert !i2c_valid(120, 0, 1)
+    assert !i2c_valid(64, 256, 1)
+    assert !i2c_valid(64, 0, 0)
+    assert !i2c_valid(64, 0, 65536)
+}
+
+test "I2C error flags win over simultaneous completion" {
+    assert i2c_error(0x80u32) == 0
+    assert i2c_error(0xa0u32) == -5
+    assert i2c_error(0x480u32) == -4
+    assert i2c_error(0x180u32) == -2
+    assert i2c_error(0x84u32) == -6
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "probe"
+    caps: []
+    ffi: Ffi { symbols: ["probe_level", "esp32s3_gpio_read", "probe_anchor"] }
+}

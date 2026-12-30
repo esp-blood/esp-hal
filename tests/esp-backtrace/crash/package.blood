@@ -1,0 +1,5 @@
+Package {
+    name: "crash"
+    caps: []
+    ffi: Ffi { symbols: ["blood_main", "crash_anchor"] }
+}

@@ -1,0 +1,10 @@
+namespace esp32s3_hal
+
+test "LEDC ten-bit profile rounds the divider and bounds the requested frequency" {
+    assert pwm_divider(38) == 0u32
+    assert pwm_divider(39) == 256410u32
+    assert pwm_divider(1000) == 10000u32
+    assert pwm_divider(6000) == 1667u32
+    assert pwm_divider(39062) == 256u32
+    assert pwm_divider(39063) == 0u32
+}

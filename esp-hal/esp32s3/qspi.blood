@@ -1,0 +1,221 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 sections 30.5.8.2, 30.9 and 30.12. SPI3, half duplex.
+// Single-wire command and address, CS setup and hold, optional DOUT.
+// FWRITE_QUAD applies only to DOUT. Leave DOUTDIN, MISO and dummy off.
+priv const QSPI_HEADER: u32 = 0xc00000c0u32
+priv const QSPI_SINGLE: u32 = QSPI_HEADER | (1u32 << 27u32)
+priv const QSPI_QUAD: u32 = QSPI_SINGLE | (1u32 << 13u32)
+priv const QSPI_FAULTS: u32 = PAC_SPI3_MST_RX_AFIFO_WFULL_ERR_INT_RAW_MASK
+    | PAC_SPI3_MST_TX_AFIFO_REMPTY_ERR_INT_RAW_MASK
+priv const QSPI_DONE: u32 = PAC_SPI3_TRANS_DONE_INT_RAW_MASK
+// ESP32-S3 TRM v1.8 §30.12, SPI3_MISC.CS_KEEP_ACTIVE.
+priv const QSPI_KEEP_CS: u32 = 1u32 << 30u32
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/system_reg.h.
+// Avoid touching the peripheral while gated or held in reset.
+priv fn qspi_enabled() -> bool needs { Mmio } {
+    (Mmio.load(GATES_CLOCK) & PAC_SYSTEM_SPI3_CLK_EN_MASK) != 0 &&
+        (Mmio.load(GATES_RESET) & PAC_SYSTEM_SPI3_RST_MASK) == 0
+}
+
+priv fn qspi_idle() -> bool needs { Mmio } {
+    (Mmio.load(PAC_SPI3_CMD) & (PAC_SPI3_USR_MASK | PAC_SPI3_UPDATE_MASK)) == 0
+}
+
+priv fn qspi_ready() -> bool needs { Mmio } {
+    qspi_enabled() && qspi_idle() && (Mmio.load(PAC_SPI3_CLK_GATE) & 7u32) == 3u32
+}
+
+// ESP-IDF v6.0.2 esp_hal_gpspi/esp32s3/include/hal/spi_ll.h,
+// spi_ll_apply_config. Synchronize the APB and SPI clock domains.
+priv fn qspi_update(polls: i32) -> bool needs { Mmio } {
+    Mmio.store(PAC_SPI3_CMD, PAC_SPI3_UPDATE_MASK)
+    for _ in 0..polls {
+        if qspi_idle() { return true }
+    }
+    false
+}
+
+/// Enable and reset exclusively owned SPI3. Caller serializes SYSTEM access.
+@export("esp32s3_qspi_init_mode")
+pub fn qspi_init_mode(mode: i32, polls: i32) -> i32 needs { Mmio } {
+    if (mode != 0 && mode != 3) || !spi_valid_budget(polls) { return -1 }
+    if qspi_enabled() && !qspi_idle() { return -3 }
+    if gates_enable(PAC_SYSTEM_SPI3_CLK_EN_MASK) != 0 { return -3 }
+
+    // ESP32-S3 TRM v1.8 sections 30.7 and 30.12, ESP-IDF v6.0.2
+    // soc/esp32s3/include/soc/clk_tree_defs.h. Select the 40 MHz XTAL,
+    // enable the master clock and use it directly with CLK_EQU_SYSCLK.
+    // CPU FIFO only, MSB first, idle data high.
+    Mmio.store(PAC_SPI3_CLK_GATE, 3u32)
+    Mmio.store(PAC_SPI3_SLAVE, 0u32)
+    Mmio.store(PAC_SPI3_DMA_INT_ENA, 0u32)
+    Mmio.store(PAC_SPI3_DMA_CONF, 0u32)
+    Mmio.store(PAC_SPI3_CTRL, 0x003c0000u32)
+    Mmio.store(PAC_SPI3_CLOCK, 1u32 << 31u32)
+
+    // TRM Table 30.7-1. CK_OUT_EDGE=0 for both modes. CK_IDLE_EDGE=1
+    // for mode 3. SPI3 has three CS lines, use only active-low CS0.
+    // USER1 sets 24 address bits, one hold and setup cycle, end on RX
+    // AFIFO full. USER=0 leaves no frame pending.
+    let misc = if mode == 3 { 0x20000006u32 } else { 6u32 }
+    Mmio.store(PAC_SPI3_MISC, misc)
+    Mmio.store(PAC_SPI3_USER1, (23u32 << 27u32) | (1u32 << 22u32) | (1u32 << 16u32))
+    Mmio.store(PAC_SPI3_USER, 0u32)
+    Mmio.store(PAC_SPI3_MS_DLEN, 0u32)
+    if qspi_update(polls) { 0 } else { -2 }
+}
+
+/// Default to mode 3 with idle-high clock.
+@export("esp32s3_qspi_init")
+pub fn qspi_init(polls: i32) -> i32 needs { Mmio } {
+    qspi_init_mode(3, polls)
+}
+
+/// Route six previously prepared outputs, handing off idle-high CS0 last.
+@export("esp32s3_qspi_route")
+pub fn qspi_route(clk: i32, d0: i32, d1: i32, d2: i32, d3: i32, cs: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(clk) || !gpio_can_init(d0) || !gpio_can_init(d1) ||
+        !gpio_can_init(d2) || !gpio_can_init(d3) { return -1 }
+    // TRM v1.8 section 8.4. Only the CS argument can name the VDD_SPI
+    // strap, after boot and an explicit gpio_claim_output by the caller.
+    if !gpio_can_init(cs) && !(cs == 45 && gpio_extended_pad(cs)) { return -1 }
+    if clk == d0 || clk == d1 || clk == d2 || clk == d3 || clk == cs ||
+        d0 == d1 || d0 == d2 || d0 == d3 || d0 == cs ||
+        d1 == d2 || d1 == d3 || d1 == cs || d2 == d3 || d2 == cs || d3 == cs { return -1 }
+    if !qspi_ready() { return -3 }
+
+    // ESP-IDF v6.0.2 components/soc/esp32s3/include/soc/gpio_sig_map.h
+    // and TRM v1.8 Table 30.5-2. SPI3 uses D, Q, WP, HD for SIO0..3.
+    matrix_output(clk, 66u32)
+    matrix_output(d0, 68u32)
+    matrix_output(d1, 67u32)
+    matrix_output(d2, 70u32)
+    matrix_output(d3, 69u32)
+    matrix_output(cs, 71u32)
+    0
+}
+
+// TRM v1.8 section 30.11. W0..W15 are consecutive 32-bit registers.
+priv fn qspi_word(index: i32) -> u32 {
+    PAC_SPI3_W0 + ((index.to_u32() & 15u32) << 2u32)
+}
+
+priv fn qspi_header(command: i32, address: i32) -> i32 needs { Mmio } {
+    if command < 0 || command > 255 || address < 0 || address > 16777215 { return -1 }
+    if !qspi_ready() { return -3 }
+    // A failed stream can still hold CS. Require reinitialization first.
+    if (Mmio.load(PAC_SPI3_MISC) & QSPI_KEEP_CS) != 0 { return -3 }
+
+    // ESP-IDF v6.0.2 spi_ll.h spi_ll_set_address and spi_ll_set_command.
+    // MSB first uses the upper 24 address bits and the low command byte.
+    // USER2 keeps the TX AFIFO empty termination policy (bit 27).
+    Mmio.store(PAC_SPI3_DMA_INT_CLR, QSPI_DONE | QSPI_FAULTS)
+    Mmio.store(PAC_SPI3_ADDR, address.to_u32() << 8u32)
+    Mmio.store(PAC_SPI3_USER2, 0x78000000u32 | command.to_u32())
+    0
+}
+
+/// Prepare one zero-filled frame. Count excludes the 8-bit command and
+/// 24-bit address. For a header alone, set both count and quad to zero.
+@export("esp32s3_qspi_prepare")
+pub fn qspi_prepare(command: i32, address: i32, count: i32, quad: i32) -> i32 needs { Mmio } {
+    if count < 0 || count > 64 || quad < 0 || quad > 1 || (quad == 1 && count == 0) { return -1 }
+    let ready = qspi_header(command, address)
+    if ready != 0 { return ready }
+    let last = if count == 0 { 0u32 } else { (count * 8 - 1).to_u32() }
+    Mmio.store(PAC_SPI3_MS_DLEN, last)
+    let words = (count + 3) / 4
+    for index in 0..words {
+        Mmio.store(qspi_word(index), 0u32)
+    }
+    let phases = if count == 0 { QSPI_HEADER } else if quad == 1 { QSPI_QUAD } else { QSPI_SINGLE }
+    Mmio.store(PAC_SPI3_USER, phases)
+    0
+}
+
+// Use only controller state. DONE remains latched until a new prepare.
+priv fn qspi_pending() -> i32 needs { Mmio } {
+    if !qspi_ready() { return -3 }
+    let status = Mmio.load(PAC_SPI3_DMA_INT_RAW)
+    if (status & QSPI_FAULTS) != 0 { return -4 }
+    if (status & QSPI_DONE) != 0 { return -5 }
+    let phases = Mmio.load(PAC_SPI3_USER)
+    if phases == QSPI_HEADER { return 0 }
+    if phases != QSPI_SINGLE && phases != QSPI_QUAD { return -5 }
+    let last = Mmio.load(PAC_SPI3_MS_DLEN) & PAC_SPI3_MS_DATA_BITLEN_MASK
+    if last >= 512u32 || (last & 7u32) != 7u32 { return -5 }
+    (last >> 3u32).to_i32() + 1
+}
+
+/// Stage a zero-based payload word, least significant byte first.
+@export("esp32s3_qspi_stage")
+pub fn qspi_stage(index: i32, word: u32) -> i32 needs { Mmio } {
+    if index < 0 || index >= 16 { return -1 }
+    let count = qspi_pending()
+    if count < 0 { return count }
+    let keep = spi_mask(count - index * 4)
+    if keep == 0 { return -1 }
+    Mmio.store(qspi_word(index), word & keep)
+    0
+}
+
+/// Send one prepared frame under one CS0 assertion. Timeout does not abort.
+@export("esp32s3_qspi_send")
+pub fn qspi_send(polls: i32) -> i32 needs { Mmio } {
+    if !spi_valid_budget(polls) { return -1 }
+    let count = qspi_pending()
+    if count < 0 { return count }
+    qspi_launch(polls)
+}
+
+priv fn qspi_launch(polls: i32) -> i32 needs { Mmio } {
+    if !qspi_update(polls) { return -2 }
+    // TRM v1.8 section 30.5.8.4. Pulse all three write-triggered FIFO
+    // resets after UPDATE and before starting the half-duplex transfer.
+    Mmio.store(PAC_SPI3_DMA_CONF, PAC_SPI3_DMA_AFIFO_RST_MASK |
+        PAC_SPI3_BUF_AFIFO_RST_MASK | PAC_SPI3_RX_AFIFO_RST_MASK)
+    Mmio.store(PAC_SPI3_CMD, PAC_SPI3_USR_MASK)
+    for _ in 0..polls {
+        let idle = qspi_idle()
+        let status = Mmio.load(PAC_SPI3_DMA_INT_RAW)
+        if (status & QSPI_FAULTS) != 0 { return -4 }
+        if idle && (status & QSPI_DONE) != 0 { return 0 }
+    }
+    -2
+}
+
+/// Send count copies of a 16-bit word on four lines, low byte first.
+/// The device must tolerate pauses with CS low. Reinitialize after a fault.
+@export("esp32s3_qspi_repeat16")
+pub fn qspi_repeat16(command: i32, address: i32, word: i32, count: i32, polls: i32) -> i32 needs { Mmio } {
+    if word < 0 || word > 65535 || count < 1 || !spi_valid_budget(polls) { return -1 }
+    let ready = qspi_header(command, address)
+    if ready != 0 { return ready }
+
+    // ESP32-S3 TRM v1.8 §30.5.5.1. CPU master TX with MOSI_HIGHPART
+    // clear wraps from byte 63 to W0. Fill the repeated pattern once.
+    let pair = word.to_u32() | (word.to_u32() << 16u32)
+    let words = if count >= 32 { 16 } else { (count + 1) / 2 }
+    for index in 0..words {
+        Mmio.store(qspi_word(index), pair)
+    }
+
+    // TRM v1.8 register 30.7, §30.5.8.2 and SPI3_MISC.CS_KEEP_ACTIVE.
+    // The 18-bit length stores bits minus one. Continue with DOUT alone.
+    let last = (count - 1) / 16384
+    let misc = if last != 0 { Mmio.load(PAC_SPI3_MISC) } else { 0u32 }
+    for part in 0..(last + 1) {
+        if part != 0 { Mmio.store(PAC_SPI3_DMA_INT_CLR, QSPI_DONE | QSPI_FAULTS) }
+        if part == 0 && last != 0 { Mmio.store(PAC_SPI3_MISC, misc | QSPI_KEEP_CS) }
+        if part == last && last != 0 { Mmio.store(PAC_SPI3_MISC, misc) }
+        let phases = if part == 0 { QSPI_QUAD } else { QSPI_QUAD & 0x3fffffffu32 }
+        let n = if part == last { 1 + ((count - 1) & 16383) } else { 16384 }
+        Mmio.store(PAC_SPI3_USER, phases)
+        Mmio.store(PAC_SPI3_MS_DLEN, (n * 16 - 1).to_u32())
+        let sent = qspi_launch(polls)
+        if sent != 0 { return sent }
+    }
+    0
+}

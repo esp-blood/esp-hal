@@ -1,0 +1,173 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{system_reg,ledc_reg}.h.
+// Eight LSCHn groups at a 0x14 stride and four LSTIMERn groups at 0x08.
+// Validate the signed indices before computing bounded offsets.
+priv const PWM_GATE: u32 = PAC_SYSTEM_LEDC_CLK_EN_MASK
+priv const PWM_ENABLE: u32 = PAC_LEDC_SIG_OUT_EN_LSCH0_MASK
+priv const PWM_SELECT: u32 = PAC_LEDC_TIMER_SEL_LSCH0_MASK
+priv const PWM_MODE: u32 = PAC_LEDC_TICK_SEL_LSTIMER0_MASK | PAC_LEDC_LSTIMER0_RST_MASK |
+    PAC_LEDC_LSTIMER0_PAUSE_MASK | PAC_LEDC_LSTIMER0_DUTY_RES_MASK
+
+priv fn pwm_valid(channel: i32, timer: i32) -> bool {
+    channel >= 0 && channel < 8 && timer >= 0 && timer < 4
+}
+
+priv fn pwm_offset(channel: i32) -> u32 {
+    (channel.to_u32() & 7u32) * 20u32
+}
+
+priv fn pwm_timer_address(timer: i32) -> u32 {
+    PAC_LEDC_LSTIMER0_CONF + ((timer.to_u32() & PWM_SELECT) << 3u32)
+}
+
+// ESP32-S3 TRM v1.8 section 35.3.2.1. All four timers share this source.
+priv fn pwm_xtal() -> bool needs { Mmio } {
+    (Mmio.load(PAC_LEDC_CONF) & PAC_LEDC_APB_CLK_SEL_MASK) == 3u32
+}
+
+priv fn pwm_running(channel: i32, timer: i32) -> bool needs { Mmio } {
+    if (Mmio.load(GATES_CLOCK) & PWM_GATE) == 0 || (Mmio.load(GATES_RESET) & PWM_GATE) != 0 {
+        return false
+    }
+    let control = Mmio.load(PAC_LEDC_LSCH0_CONF0 + pwm_offset(channel))
+    if (control & (PWM_ENABLE | PWM_SELECT)) != (PWM_ENABLE | timer.to_u32()) { return false }
+
+    // ESP-IDF v6.0.2 esp_driver_ledc/src/ledc.c, LEDC_IS_DIV_INVALID.
+    // Only the divider may vary in this active 10-bit profile.
+    let config = Mmio.load(pwm_timer_address(timer))
+    (config & PWM_MODE) == 10u32 &&
+        (config & PAC_LEDC_CLK_DIV_LSTIMER0_MASK) >= 0x1000u32 && pwm_xtal()
+}
+
+// ESP-IDF v6.0.2 esp_driver_ledc/src/ledc.c ledc_calculate_divisor and
+// esp_hal_ledc/esp32s3/include/hal/ledc_ll.h LEDC_LL_FRACTIONAL_BITS.
+// With a 40 MHz XTAL and 1024 ticks per period the 10.8 fixed-point
+// divider is 10000000 / Hz. Round to the nearest representable divider.
+priv fn pwm_divider(hz: i32) -> u32 {
+    if hz < 39 || hz > 39062 { return 0u32 }
+    let rate = hz.to_u32()
+    (10000000u32 + (rate >> 1u32)) / rate
+}
+
+// ESP-IDF v6.0.2 docs/en/api-reference/peripherals/ledc.rst and
+// soc/esp32s3/include/soc/soc_caps.h. At 10 bits, below the 14-bit
+// maximum, 1024 represents a full period without overflowing the counter.
+priv fn pwm_valid_duty(duty: i32) -> bool {
+    duty >= 0 && duty <= 1024
+}
+
+// ESP-IDF v6.0.2 ledc_reg.h. Raw and clear flags for DUTY_CHNG_END
+// occupy bits 4..11. Acknowledge only the selected channel.
+priv fn pwm_event(channel: i32) -> u32 {
+    PAC_LEDC_DUTY_CHNG_END_LSCH0_INT_RAW_MASK << (channel.to_u32() & 7u32)
+}
+
+// esp-hal 2332dba esp-hal/src/ledc/low_level/v2.rs and ESP-IDF v6.0.2
+// ledc_reg.h LSCHn_DUTY, CONF0/1. Arm one step of zero scale.
+priv fn pwm_apply(channel: i32, timer: i32, duty: i32) needs { Mmio } {
+    let offset = pwm_offset(channel)
+    let control = PWM_ENABLE | timer.to_u32()
+    Mmio.store(PAC_LEDC_INT_CLR, pwm_event(channel))
+    Mmio.store(PAC_LEDC_LSCH0_DUTY + offset, duty.to_u32() << 4u32)
+    Mmio.store(PAC_LEDC_LSCH0_CONF0 + offset, control)
+    Mmio.store(PAC_LEDC_LSCH0_CONF1 + offset, 0xc0100400u32)
+    Mmio.store(PAC_LEDC_LSCH0_CONF0 + offset, control | PAC_LEDC_PARA_UP_LSCH0_MASK)
+}
+
+// The hardware is the only owner of channel bindings. Inspect all enabled
+// outputs before pulsing reset or touching a shared timer.
+priv fn pwm_bind(channel: i32, timer: i32, div: u32) -> i32 needs { Mmio } {
+    let clocks = Mmio.load(GATES_CLOCK)
+    if (clocks & PWM_GATE) == 0 {
+        Mmio.store(GATES_CLOCK, clocks | PWM_GATE)
+        if (Mmio.load(GATES_CLOCK) & PWM_GATE) == 0 { return -3 }
+    }
+    let active = 0u32
+    if (Mmio.load(GATES_RESET) & PWM_GATE) == 0 {
+        for n in 0..8 {
+            let control = Mmio.load(PAC_LEDC_LSCH0_CONF0 + pwm_offset(n.to_i32()))
+            if (control & PWM_ENABLE) != 0 {
+                if n.to_i32() == channel { return -3 }
+                active = active | (1u32 << (control & PWM_SELECT))
+            }
+        }
+    }
+    if active == 0 {
+        if gates_enable(PWM_GATE) != 0 { return -3 }
+        Mmio.store(PAC_LEDC_CONF, 3u32)
+    }
+    if !pwm_xtal() { return -3 }
+    let address = pwm_timer_address(timer)
+    let config = 10u32 | (div << 4u32)
+    if (active & (1u32 << (timer.to_u32() & PWM_SELECT))) != 0 {
+        if (Mmio.load(address) & (PWM_MODE | PAC_LEDC_CLK_DIV_LSTIMER0_MASK)) != config { return -3 }
+    } else {
+        Mmio.store(address, config | PAC_LEDC_LSTIMER0_PARA_UP_MASK)
+    }
+    0
+}
+
+/// Reserve LEDC and serialize clock, timer and channel updates.
+@export("esp32s3_pwm_channel_start")
+pub fn pwm_channel_start(channel: i32, timer: i32, hz: i32, duty: i32) -> i32 needs { Mmio } {
+    let div = pwm_divider(hz)
+    if !pwm_valid(channel, timer) || div == 0u32 || !pwm_valid_duty(duty) { return -1 }
+    if pwm_bind(channel, timer, div) != 0 { return -3 }
+    Mmio.store(PAC_LEDC_LSCH0_HPOINT + pwm_offset(channel), 0u32)
+    pwm_apply(channel, timer, duty)
+    0
+}
+
+/// Route a running channel to a prepared push-pull pad.
+@export("esp32s3_pwm_channel_route")
+pub fn pwm_channel_route(channel: i32, timer: i32, pin: i32) -> i32 needs { Mmio } {
+    if !pwm_valid(channel, timer) || !gpio_can_init(pin) { return -1 }
+    if !pwm_running(channel, timer) { return -3 }
+    // ESP-IDF v6.0.2 esp32s3/include/soc/gpio_sig_map.h. LEDC_LS_SIG_OUT0..7 = 73..80.
+    matrix_output(pin, 73u32 + (channel.to_u32() & 7u32))
+    0
+}
+
+/// Request a new duty after the previous update completes.
+@export("esp32s3_pwm_channel_duty")
+pub fn pwm_channel_duty(channel: i32, timer: i32, duty: i32) -> i32 needs { Mmio } {
+    if !pwm_valid(channel, timer) || !pwm_valid_duty(duty) { return -1 }
+    if !pwm_running(channel, timer) || (Mmio.load(PAC_LEDC_INT_RAW) & pwm_event(channel)) == 0 {
+        return -3
+    }
+    pwm_apply(channel, timer, duty)
+    0
+}
+
+/// Disable the output at idle low. The timer and matrix stay configured.
+@export("esp32s3_pwm_channel_stop")
+pub fn pwm_channel_stop(channel: i32, timer: i32) -> i32 needs { Mmio } {
+    if !pwm_valid(channel, timer) { return -1 }
+    if !pwm_running(channel, timer) { return -3 }
+    // ESP-IDF v6.0.2 esp_driver_ledc/src/ledc.c ledc_stop. Clear SIG_OUT_EN
+    // and IDLE_LV, retain TIMER_SEL and latch the change with PARA_UP.
+    let control = timer.to_u32() | PAC_LEDC_PARA_UP_LSCH0_MASK
+    Mmio.store(PAC_LEDC_LSCH0_CONF0 + pwm_offset(channel), control)
+    0
+}
+
+@export("esp32s3_pwm_start")
+pub fn pwm_start(hz: i32, duty: i32) -> i32 needs { Mmio } {
+    pwm_channel_start(0, 0, hz, duty)
+}
+
+@export("esp32s3_pwm_route")
+pub fn pwm_route(pin: i32) -> i32 needs { Mmio } {
+    pwm_channel_route(0, 0, pin)
+}
+
+@export("esp32s3_pwm_duty")
+pub fn pwm_duty(duty: i32) -> i32 needs { Mmio } {
+    pwm_channel_duty(0, 0, duty)
+}
+
+@export("esp32s3_pwm_stop")
+pub fn pwm_stop() -> i32 needs { Mmio } {
+    pwm_channel_stop(0, 0)
+}

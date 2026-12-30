@@ -1,0 +1,68 @@
+namespace esp_println
+
+// esp-hal/esp32s3/uart.blood owns the console registers and per-wait budget.
+extern service Console {
+    fn write(byte: i32, polls: i32) -> i32 = "esp32s3_uart_write"
+    fn flush(polls: i32) -> i32 = "esp32s3_uart_flush"
+}
+
+priv fn valid_budget(polls: i32) -> bool {
+    polls >= 1 && polls <= 65535
+}
+
+/// Queue one to four bytes, least significant byte first. NUL is data.
+@export("esp_println_word")
+pub fn word(value: u32, count: i32, polls: i32) -> i32 needs { Console } {
+    if count < 1 || count > 4 || !valid_budget(polls) { return -1 }
+    for i in 0..count {
+        let byte = (value >> (i.to_u32() * 8u32)) & 255u32
+        let status = Console.write(byte.to_i32(), polls)
+        if status != 0 { return status }
+    }
+    0
+}
+
+@export("esp_println_decimal")
+pub fn decimal(value: i32, polls: i32) -> i32 needs { Console } {
+    if !valid_budget(polls) { return -1 }
+    if value < 0 {
+        let status = Console.write(45, polls)
+        if status != 0 { return status }
+    }
+
+    // Negate individual digits so the minimum signed value stays representable.
+    let place: i32 = 1000000000
+    let started = false
+    while place > 0 {
+        let digit = (value / place) % 10
+        if digit != 0 || started || place == 1 {
+            let byte = if digit < 0 { 48 - digit } else { 48 + digit }
+            let status = Console.write(byte, polls)
+            if status != 0 { return status }
+            started = true
+        }
+        place = place / 10
+    }
+    0
+}
+
+/// Queue exactly eight lowercase digits without a prefix.
+@export("esp_println_hex")
+pub fn hex(value: u32, polls: i32) -> i32 needs { Console } {
+    if !valid_budget(polls) { return -1 }
+    for i in 0u32..8u32 {
+        let digit = ((value >> (28u32 - i * 4u32)) & 15u32).to_i32()
+        let byte = if digit < 10 { 48 + digit } else { 87 + digit }
+        let status = Console.write(byte, polls)
+        if status != 0 { return status }
+    }
+    0
+}
+
+/// Match tests/rt/hello's CRLF on the wire. Drain only a complete line.
+@export("esp_println_end")
+pub fn end(polls: i32) -> i32 needs { Console } {
+    let status = word(0x0a0du32, 2, polls)
+    if status != 0 { return status }
+    Console.flush(polls)
+}

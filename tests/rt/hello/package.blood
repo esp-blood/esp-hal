@@ -1,0 +1,7 @@
+Package {
+    name: "hello"
+    caps: []
+    ffi: Ffi {
+        symbols: ["blood_main", "esp32s3_uart_write", "esp32s3_uart_flush", "hello_anchor"]
+    }
+}

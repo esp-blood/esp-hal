@@ -1,0 +1,192 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 §§28.6–28.9 and IDF v6.0.2 soc/esp32s3/register/
+// soc/i2s_reg.h. Master, stereo, left aligned, MSB first, WS low first,
+// TX_MONO_FST_VLD at reset value. Enable both slots and stop on empty.
+priv const I2S_CONF: u32 = PAC_I2S0_TX_TDM_EN_MASK | PAC_I2S0_TX_STOP_EN_MASK
+    | PAC_I2S0_TX_PCM_BYPASS_MASK | 0x8200u32
+// BCK_NO_DLY and Philips shift. Slot, half frame, sample and WS width
+// are each 16 bits. Encode each width and the BCK divisor minus one.
+priv const I2S_FRAME: u32 = 0x40000000u32 | PAC_I2S0_TX_MSB_SHIFT_MASK
+    | (15u32 << 24u32) | (15u32 << 18u32) | (15u32 << 13u32) | (7u32 << 7u32) | 15u32
+priv const I2S_CLOCK: u32 = PAC_I2S0_CLK_EN_MASK | PAC_I2S0_TX_CLK_ACTIVE_MASK
+// IDF v6.0.2 soc/esp32s3/register/soc/i2s_reg.h, I2S_MCLK_SEL
+// in RX_CLKM_CONF and I2S_PCM2PDM_CONV_EN in TX_PCM2PDM_CONF.
+priv const I2S_RX_MCLK: u32 = 0x20000000u32
+priv const I2S_PCM_TO_PDM: u32 = 0x02000000u32
+priv const I2S_EVENTS: u32 = PAC_I2S0_TX_HUNG_INT_RAW_MASK | PAC_I2S0_TX_DONE_INT_RAW_MASK
+
+priv fn i2s_enabled() -> bool needs { Mmio } {
+    (Mmio.load(GATES_CLOCK) & PAC_SYSTEM_I2S0_CLK_EN_MASK) != 0 &&
+        (Mmio.load(GATES_RESET) & PAC_SYSTEM_I2S0_RST_MASK) == 0
+}
+
+priv fn i2s_idle() -> bool needs { Mmio } {
+    (Mmio.load(PAC_I2S0_STATE) & PAC_I2S0_TX_IDLE_MASK) != 0
+}
+
+// No driver state. Require the same idle configuration at each entry.
+priv fn i2s_ready() -> bool needs { Mmio } {
+    i2s_enabled() && Mmio.load(PAC_I2S0_TX_CONF) == I2S_CONF &&
+        Mmio.load(PAC_I2S0_TX_CONF1) == I2S_FRAME &&
+        (Mmio.load(PAC_I2S0_RX_CLKM_CONF) & I2S_RX_MCLK) == 0 &&
+        (Mmio.load(PAC_I2S0_TX_PCM2PDM_CONF) & I2S_PCM_TO_PDM) == 0 &&
+        Mmio.load(PAC_I2S0_TX_CLKM_CONF) == (I2S_CLOCK | 9u32) &&
+        Mmio.load(PAC_I2S0_TX_CLKM_DIV_CONF) == 0x080c080fu32 &&
+        Mmio.load(PAC_I2S0_TX_TDM_CTRL) == 0x10003u32 &&
+        Mmio.load(PAC_I2S0_INT_ENA) == 0 && i2s_idle()
+}
+
+// IDF v6.0.2 esp_hal_i2s/esp32s3/include/hal/i2s_ll.h,
+// i2s_ll_tx_set_mclk and i2s_ll_tx_set_raw_clk_div. Start with N=2
+// after reset, then set YN1, Z, Y, X and N in order (double division
+// workaround). 40 MHz XTAL / (9 + 49/64) = 4.096 MHz. Z = 64-49 = 15,
+// Y = 64 % 15 = 4, X = floor(64/15)-1 = 3. MCLK / 8 / 32 = 16 kHz.
+priv fn i2s_clock_init() needs { Mmio } {
+    Mmio.store(PAC_I2S0_TX_CLKM_CONF, I2S_CLOCK | 2u32)
+    Mmio.store(PAC_I2S0_RX_CLKM_CONF, Mmio.load(PAC_I2S0_RX_CLKM_CONF) & ~I2S_RX_MCLK)
+    Mmio.store(PAC_I2S0_TX_CLKM_DIV_CONF, 0x200u32)
+    Mmio.store(PAC_I2S0_TX_CLKM_DIV_CONF, 0x08000200u32)
+    Mmio.store(PAC_I2S0_TX_CLKM_DIV_CONF, 0x0800020fu32)
+    Mmio.store(PAC_I2S0_TX_CLKM_DIV_CONF, 0x0800080fu32)
+    Mmio.store(PAC_I2S0_TX_CLKM_DIV_CONF, 0x080c080fu32)
+    Mmio.store(PAC_I2S0_TX_CLKM_CONF, I2S_CLOCK | 9u32)
+}
+
+// TRM §§28.7, 28.12. Reset strobes are write-triggered. Clear only
+// TX status, through INT_CLR, before accepting a new completion.
+priv fn i2s_reset_tx() needs { Mmio } {
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF | PAC_I2S0_TX_FIFO_RESET_MASK | PAC_I2S0_TX_RESET_MASK)
+    Mmio.store(PAC_I2S0_INT_CLR, I2S_EVENTS)
+}
+
+/// Reserve all of I2S0, including the shared MCLK. TRM §28.11.1.
+/// Like esp-hal 2332dba i2s/master/low_level/v2.rs, use standard TDM
+/// with PCM conversion bypassed. No codec power or control bus access.
+@export("esp32s3_i2s_init")
+pub fn i2s_init(polls: i32) -> i32 needs { Mmio } {
+    if polls < 1 || polls > 65535 { return -1 }
+    if i2s_enabled() {
+        if (Mmio.load(PAC_I2S0_RX_CONF) & (PAC_I2S0_RX_START_MASK | 0x100u32)) != 0 ||
+            (Mmio.load(PAC_I2S0_TX_CONF) & (PAC_I2S0_TX_START_MASK | PAC_I2S0_TX_UPDATE_MASK)) != 0 ||
+            Mmio.load(PAC_I2S0_INT_ENA) != 0 || !i2s_idle() { return -3 }
+    }
+    if gates_enable(PAC_SYSTEM_I2S0_CLK_EN_MASK) != 0 { return -3 }
+    i2s_clock_init()
+    Mmio.store(PAC_I2S0_INT_ENA, 0u32)
+    Mmio.store(PAC_I2S0_TX_PCM2PDM_CONF, Mmio.load(PAC_I2S0_TX_PCM2PDM_CONF) & ~I2S_PCM_TO_PDM)
+    Mmio.store(PAC_I2S0_TX_TDM_CTRL, 0x10003u32)
+    Mmio.store(PAC_I2S0_TX_CONF1, I2S_FRAME)
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF)
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF | PAC_I2S0_TX_UPDATE_MASK)
+    for _ in 0..polls {
+        if (Mmio.load(PAC_I2S0_TX_CONF) & PAC_I2S0_TX_UPDATE_MASK) == 0 {
+            i2s_reset_tx()
+            if i2s_ready() { return 0 }
+            return -3
+        }
+    }
+    -2
+}
+
+priv fn i2s_pin(pin: i32) -> bool {
+    gpio_can_init(pin) || gpio_extended_pad(pin)
+}
+
+// Read back the GPIO matrix fields before a board enables its codec.
+// See matrix.blood for GPIO_FUNCn_OUT_SEL_CFG and output enable polarity.
+priv fn i2s_connect(pin: i32, signal: u32) -> bool needs { Mmio } {
+    matrix_output(pin, signal)
+    let route = PAC_GPIO_FUNC0_OUT_SEL_CFG + gpio_word_offset(pin)
+    (Mmio.load(route) & MATRIX_OUTPUT_FIELDS) == signal
+}
+
+/// Caller first claims each pin as a digital push-pull output.
+/// IDF v6.0.2 soc/esp32s3/include/soc/gpio_sig_map.h,
+/// I2S0_MCLK_OUT_IDX and I2S0O_{BCK,WS,SD}_OUT_IDX.
+@export("esp32s3_i2s_route")
+pub fn i2s_route(mclk: i32, bclk: i32, ws: i32, dout: i32) -> i32 needs { Mmio } {
+    if !i2s_pin(mclk) || !i2s_pin(bclk) || !i2s_pin(ws) || !i2s_pin(dout) { return -1 }
+    if mclk == bclk || mclk == ws || mclk == dout ||
+        bclk == ws || bclk == dout || ws == dout { return -1 }
+    if !i2s_ready() { return -3 }
+    if !i2s_connect(dout, 25u32) || !i2s_connect(ws, 24u32) ||
+        !i2s_connect(bclk, 22u32) || !i2s_connect(mclk, 23u32) { return -3 }
+    0
+}
+
+// TRM §§3.6, 3.8. Own GDMA OUT channel 0 only. Do not disturb IN.
+priv fn i2s_parked() -> bool needs { Mmio } {
+    (Mmio.load(DMA_TX_LINK) & 0xf00000u32) == PAC_GDMA_OUTLINK_PARK_CH0_MASK
+}
+
+priv fn i2s_reset_dma() needs { Mmio } {
+    Mmio.store(PAC_GDMA_OUT_CONF0_CH0, PAC_GDMA_OUT_RST_CH0_MASK)
+    Mmio.store(PAC_GDMA_OUT_CONF0_CH0, 0u32)
+}
+
+// TRM §§3.8, 28.11.1. Never release a live DMA link or fake CPU ownership.
+priv fn i2s_abort(link: u32, polls: i32, reason: i32) -> i32 needs { Mmio } {
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF)
+    Mmio.store(DMA_TX_LINK, link | PAC_GDMA_OUTLINK_STOP_CH0_MASK)
+    for _ in 0..polls {
+        if i2s_parked() && i2s_idle() {
+            i2s_reset_dma()
+            i2s_reset_tx()
+            Mmio.store(PAC_GDMA_OUT_PERI_SEL_CH0, 0x3fu32)
+            return reason
+        }
+    }
+    -5
+}
+
+priv fn i2s_fault(dma: u32, status: u32) -> bool {
+    dma_fault(dma, 0u32) || (status & PAC_I2S0_TX_HUNG_INT_RAW_MASK) != 0
+}
+
+/// One finite buffer of interleaved 16-bit stereo frames. The caller
+/// reserves the descriptor, payload, I2S0 and GDMA OUT0. See docs/i2s.md.
+@export("esp32s3_i2s_write")
+pub fn i2s_write(src: u32, size: u32, desc: u32, polls: i32) -> i32 needs { Mmio } {
+    if polls < 1 || polls > 65535 || size < 4 || size > 4092 || (size & 3u32) != 0 { return -1 }
+    if !dma_region(src, size) || !dma_region(desc, 12u32) { return -1 }
+    if dma_overlap(src, src + size, desc, desc + 12u32) { return -1 }
+    if !i2s_ready() || (Mmio.load(DMA_CLOCK) & DMA_GATE) == 0 ||
+        (Mmio.load(DMA_RESET) & DMA_GATE) != 0 { return -3 }
+    if !i2s_parked() || Mmio.load(PAC_GDMA_OUT_INT_ENA_CH0) != 0 ||
+        (Mmio.load(desc) & DMA_OWNER) != 0 { return -3 }
+
+    // TRM §§3.4.1, 3.6, 3.8. Enable EOF on pop, ownership checks and
+    // writeback. Publish a single final descriptor, ownership word last.
+    i2s_reset_tx()
+    i2s_reset_dma()
+    Mmio.store(PAC_GDMA_OUT_INT_CLR_CH0, 0xffu32)
+    Mmio.store(PAC_GDMA_OUT_CONF1_CH0, PAC_GDMA_OUT_CHECK_OWNER_CH0_MASK)
+    Mmio.store(PAC_GDMA_OUT_CONF0_CH0, PAC_GDMA_OUT_AUTO_WRBACK_CH0_MASK | PAC_GDMA_OUT_EOF_MODE_CH0_MASK)
+    Mmio.store(desc + 4u32, src)
+    Mmio.store(desc + 8u32, 0u32)
+    Mmio.store(desc, 0xc0000000u32 | (size << 12u32) | size)
+
+    // IDF v6.0.2 esp_hal_dma/esp32s3/include/hal/{gdma_channel,gdma_ll}.h.
+    // Selector 3 is I2S0, 63 disconnects. Arm the outlink before TX_START.
+    let link = desc & PAC_GDMA_OUTLINK_ADDR_CH0_MASK
+    Mmio.store(PAC_GDMA_OUT_PERI_SEL_CH0, 3u32)
+    Mmio.store(DMA_TX_LINK, link)
+    Mmio.store(DMA_TX_LINK, link | PAC_GDMA_OUTLINK_START_CH0_MASK)
+    Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF | PAC_I2S0_TX_START_MASK)
+    for _ in 0..polls {
+        let sent = Mmio.load(PAC_GDMA_OUT_INT_RAW_CH0)
+        let status = Mmio.load(PAC_I2S0_INT_RAW)
+        if i2s_fault(sent, status) { return i2s_abort(link, polls, -4) }
+        // TRM §§28.11–28.12. DMA EOF can precede the final frame.
+        if (sent & PAC_GDMA_OUT_TOTAL_EOF_CH0_INT_RAW_MASK) != 0 &&
+            (status & PAC_I2S0_TX_DONE_INT_RAW_MASK) != 0 && i2s_idle() && i2s_parked() {
+            if i2s_fault(Mmio.load(PAC_GDMA_OUT_INT_RAW_CH0), Mmio.load(PAC_I2S0_INT_RAW)) ||
+                (Mmio.load(desc) & DMA_OWNER) != 0 { return i2s_abort(link, polls, -4) }
+            Mmio.store(PAC_I2S0_TX_CONF, I2S_CONF)
+            Mmio.store(PAC_GDMA_OUT_PERI_SEL_CH0, 0x3fu32)
+            return 0
+        }
+    }
+    i2s_abort(link, polls, -2)
+}

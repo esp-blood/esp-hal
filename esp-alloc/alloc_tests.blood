@@ -1,0 +1,11 @@
+namespace esp_alloc
+
+test "the header and packed map cover each supported arena" {
+    for units in 3u32..(((LIMIT - LOW) >> 4u32) + 1u32) {
+        let bytes = units << 4u32
+        let metadata = prefix(bytes)
+        assert (metadata & 15u32) == 0u32
+        assert metadata < bytes
+        assert (metadata - 16u32) * 32u32 >= bytes - metadata
+    }
+}

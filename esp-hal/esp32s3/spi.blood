@@ -1,0 +1,167 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,spi_reg}.h.
+// GPSPI2 only. CMD.USR and CMD.UPDATE clear in hardware.
+priv const SPI_USR: u32 = PAC_SPI2_USR_MASK
+priv const SPI_UPDATE: u32 = PAC_SPI2_UPDATE_MASK
+// DMA_INT_RAW and DMA_INT_CLR share TRANS_DONE (12), RX AFIFO full (17)
+// and TX AFIFO empty (18). These apply in master mode even with DMA off.
+priv const SPI_DONE: u32 = PAC_SPI2_TRANS_DONE_INT_RAW_MASK
+priv const SPI_FAULTS: u32 = 0x60000u32
+
+priv fn spi_valid_budget(polls: i32) -> bool {
+    polls > 0 && polls <= 65535
+}
+
+priv fn spi_idle() -> bool needs { Mmio } {
+    (Mmio.load(PAC_SPI2_CMD) & (SPI_USR | SPI_UPDATE)) == 0
+}
+
+// ESP-IDF v6.0.2 esp_hal_gpspi/esp32s3/include/hal/spi_ll.h,
+// spi_ll_apply_config synchronizes the APB and SPI clock domains.
+priv fn spi_update(polls: i32) -> bool needs { Mmio } {
+    Mmio.store(PAC_SPI2_CMD, SPI_UPDATE)
+    for _ in 0..polls {
+        if spi_idle() { return true }
+    }
+    false
+}
+
+/// Configure an exclusively owned, clocked, reset SPI2 for 1 MHz mode 0.
+@export("esp32s3_spi_init")
+pub fn spi_init(polls: i32) -> i32 needs { Mmio } {
+    if !spi_valid_budget(polls) { return -1 }
+    if !spi_idle() { return -3 }
+
+    // ESP-IDF v6.0.2 spi_reg.h CLK_GATE, SLAVE, DMA_INT_ENA and DMA_CONF.
+    // Select XTAL, master mode and polling. Disable DMA.
+    Mmio.store(PAC_SPI2_CLK_GATE, 3u32)
+    Mmio.store(PAC_SPI2_SLAVE, 0u32)
+    Mmio.store(PAC_SPI2_DMA_INT_ENA, 0u32)
+    Mmio.store(PAC_SPI2_DMA_CONF, 0u32)
+
+    // ESP-IDF v6.0.2 soc/esp32s3/include/soc/clk_tree_defs.h and
+    // spi_reg.h CTRL, CLOCK. MSB first, idle data lines high. XTAL 40 MHz,
+    // pre=1, n=40, high=20, low field equals n. Each count encodes n-1.
+    Mmio.store(PAC_SPI2_CTRL, 0x003c0000u32)
+    Mmio.store(PAC_SPI2_CLOCK, (39u32 << 12u32) | (19u32 << 6u32) | 39u32)
+
+    // spi_reg.h MISC, USER1/2, USER, MS_DLEN. Idle-low clock, CS0 active
+    // low, one setup and one hold cycle. Enable MISO, MOSI and DOUTDIN
+    // without address, command or dummy phases. Leave MS_DLEN at reset
+    // until a frame is prepared. Zero encodes one bit, never a whole byte.
+    Mmio.store(PAC_SPI2_MISC, 0x3eu32)
+    // Keep the reset policy that terminates a transfer on either FIFO fault.
+    Mmio.store(PAC_SPI2_USER1, (1u32 << 22u32) | (1u32 << 16u32))
+    Mmio.store(PAC_SPI2_USER2, 1u32 << 27u32)
+    Mmio.store(PAC_SPI2_USER, 0x180000c1u32)
+    Mmio.store(PAC_SPI2_MS_DLEN, 0u32)
+    if spi_update(polls) { 0 } else { -2 }
+}
+
+// ESP-IDF v6.0.2 soc/esp32s3/register/soc/spi_reg.h W0..W15,
+// soc/esp32s3/include/soc/soc_caps.h SOC_SPI_MAXIMUM_BUFFER_SIZE.
+// Both USER high-part bits are clear. Word zero holds the first four bytes.
+priv fn spi_word(index: i32) -> u32 {
+    PAC_SPI2_W0 + ((index.to_u32() & 15u32) << 2u32)
+}
+
+// esp-hal 2332dba, esp-hal/src/spi/master/low_level/mod.rs fill_fifo.
+// The partial word at the end uses only its least significant bytes.
+priv fn spi_mask(remaining: i32) -> u32 {
+    if remaining <= 0 { return 0u32 }
+    if remaining == 1 { return 0xffu32 }
+    if remaining == 2 { return 0xffffu32 }
+    if remaining == 3 { return 0xffffffu32 }
+    0xffffffffu32
+}
+
+// spi_reg.h MS_DLEN, DMA_INT_RAW and DMA_INT_CLR. Use the byte-aligned
+// length and the latched DONE bit to distinguish TX staging from RX data.
+priv fn spi_frame_size(received: bool) -> i32 needs { Mmio } {
+    if !spi_idle() { return -3 }
+    let flags = Mmio.load(PAC_SPI2_DMA_INT_RAW)
+    if (flags & SPI_FAULTS) != 0 { return -4 }
+    if ((flags & SPI_DONE) != 0) != received { return -5 }
+    let last = Mmio.load(PAC_SPI2_MS_DLEN) & 0x3ffffu32
+    if last >= 512u32 || (last & 7u32) != 7u32 { return -5 }
+    (last >> 3u32).to_i32() + 1
+}
+
+priv fn spi_begin(last_bit: u32) needs { Mmio } {
+    Mmio.store(PAC_SPI2_DMA_INT_CLR, SPI_FAULTS | SPI_DONE)
+    Mmio.store(PAC_SPI2_MS_DLEN, last_bit)
+}
+
+/// Start a fresh zero-filled frame. An omitted word sends zeros.
+@export("esp32s3_spi_prepare")
+pub fn spi_prepare(count: i32) -> i32 needs { Mmio } {
+    if count < 1 || count > 64 { return -1 }
+    if !spi_idle() { return -3 }
+    spi_begin((count * 8 - 1).to_u32())
+    let words = (count + 3) / 4
+    for index in 0..words {
+        Mmio.store(spi_word(index), 0u32)
+    }
+    0
+}
+
+/// Stage a zero-based word. Byte zero is the low byte.
+@export("esp32s3_spi_stage")
+pub fn spi_stage(index: i32, word: u32) -> i32 needs { Mmio } {
+    if index < 0 || index >= 16 { return -1 }
+    let count = spi_frame_size(false)
+    if count < 0 { return count }
+    let keep = spi_mask(count - index * 4)
+    if keep == 0 { return -1 }
+    Mmio.store(spi_word(index), word & keep)
+    0
+}
+
+priv fn spi_run(polls: i32) -> i32 needs { Mmio } {
+    if !spi_update(polls) { return -2 }
+    // ESP32-S3 TRM v1.8 section 30.5.8.3, full-duplex master sequence.
+    // Pulse the three write-triggered AFIFO resets after staging W0..15.
+    Mmio.store(PAC_SPI2_DMA_CONF, 0xe0000000u32)
+    Mmio.store(PAC_SPI2_CMD, SPI_USR)
+    for _ in 0..polls {
+        // Read the latched faults after idle to include a late FIFO error.
+        let idle = spi_idle()
+        let status = Mmio.load(PAC_SPI2_DMA_INT_RAW)
+        if (status & SPI_FAULTS) != 0 { return -4 }
+        if idle && (status & SPI_DONE) != 0 { return 0 }
+    }
+    -2
+}
+
+/// Exchange the prepared frame in one hardware CS0 assertion.
+@export("esp32s3_spi_exchange")
+pub fn spi_exchange(polls: i32) -> i32 needs { Mmio } {
+    if !spi_valid_budget(polls) { return -1 }
+    let count = spi_frame_size(false)
+    if count < 0 { return count }
+    spi_run(polls)
+}
+
+/// Read only after a successful exchange. Invalid lookups return zero.
+@export("esp32s3_spi_result")
+pub fn spi_result(index: i32) -> u32 needs { Mmio } {
+    if index < 0 || index >= 16 { return 0u32 }
+    let count = spi_frame_size(true)
+    if count < 0 { return 0u32 }
+    let keep = spi_mask(count - index * 4)
+    if keep == 0 { return 0u32 }
+    Mmio.load(spi_word(index)) & keep
+}
+
+/// Exchange one byte per CS0 assertion. A timeout does not abort the bus.
+@export("esp32s3_spi_transfer")
+pub fn spi_transfer(value: i32, polls: i32) -> i32 needs { Mmio } {
+    if value < 0 || value > 255 || !spi_valid_budget(polls) { return -1 }
+    if !spi_idle() { return -3 }
+    spi_begin(7u32)
+    Mmio.store(spi_word(0), value.to_u32())
+    let status = spi_run(polls)
+    if status != 0 { return status }
+    (Mmio.load(spi_word(0)) & 255u32).to_i32()
+}

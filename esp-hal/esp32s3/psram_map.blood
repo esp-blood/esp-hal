@@ -1,0 +1,173 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 Tables 4.3-1 and 4.3-2, ESP-IDF v6.0.2
+// components/soc/esp32s3/include/soc/{soc,ext_mem_defs}.h. A DBUS
+// page is 64 KiB. IBus shares the same 512 entries. Bit 14 invalidates
+// one entry and bit 15 selects PSRAM. This profile never maps flash.
+priv const MAP_BASE: u32 = 0x3c000000u32
+priv const MAP_MMU: u32 = 0x600c5000u32
+priv const MAP_INVALID: u32 = 0x4000u32
+priv const MAP_PSRAM: u32 = 0x8000u32
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/reg_base.h and
+// {system,extmem,sensitive,spi_mem}_reg.h.
+priv const MAP_CACHE: u32 = 0x600c4000u32
+priv const MAP_BUS: u32 = 0x600c4004u32
+priv const MAP_SYNC: u32 = 0x600c4028u32
+priv const MAP_OWNER: u32 = 0x600c4148u32
+priv const MAP_SYSTEM: u32 = 0x600c0048u32
+priv const MAP_CONNECT: u32 = 0x600c1004u32
+priv const MAP_USAGE: u32 = 0x600c1014u32
+priv const MAP_SPI: u32 = 0x60003000u32
+
+// esp-rom-elfs 20241011 esp32s3_rev0_rom.elf Cache_WriteBack_All
+// and Cache_Invalidate_DCache_All use address = count = 0. See TRM
+// 4.3.3.3 and extmem_reg.h DCACHE_SYNC_* and CACHE_ILG_INT_ST.
+priv fn map_sync(command: u32, polls: i32) -> bool needs { Mmio } {
+    Mmio.store(MAP_SYNC + 4u32, 0u32)
+    Mmio.store(MAP_SYNC + 8u32, 0u32)
+    Mmio.store(MAP_SYNC, command)
+    for _ in 0..polls {
+        if (Mmio.load(MAP_SYNC) & 15u32) == 8u32 {
+            // Reject MMU, write-to-flash and DCache operation faults.
+            return (Mmio.load(MAP_CACHE + 0xe4u32) & 0x7cu32) == 0u32
+        }
+    }
+    false
+}
+
+// UART download may leave the cache and MMU uninitialized. Only set up
+// unused SRAM2 after checking both caches are off and CPU0 owns startup.
+// TRM Table 15.3-9, ROM_Boot_Cache_Init and Cache_Occupy_DCache_MEMORY
+// in esp-rom-elfs 20241011 esp32s3_rev0_rom.elf. Match ROM's 32 KiB
+// DCache with 16-byte lines, leaving SRAM1 code, data and stack intact.
+priv fn map_cold_cache() -> bool needs { Mmio } {
+    if Mmio.load(MAP_CACHE) != 0u32 || Mmio.load(MAP_BUS) != 3u32 ||
+        (Mmio.load(MAP_CACHE + 0x60u32) & 1u32) != 0u32 ||
+        (Mmio.load(MAP_CONNECT) & 0xf0u32) != 0xf0u32 ||
+        (Mmio.load(MAP_USAGE) & 12u32) != 12u32 { return false }
+
+    let enabled = Mmio.load(MAP_SYSTEM) | 4u32
+    Mmio.store(MAP_SYSTEM, enabled | 8u32)
+    Mmio.store(MAP_SYSTEM, enabled & ~8u32)
+    if (Mmio.load(MAP_SYSTEM) & 12u32) != 4u32 { return false }
+    Mmio.store(MAP_OWNER, 0xffffffu32)
+    if Mmio.load(MAP_OWNER) != 0xffffffu32 { return false }
+    // Cache_MMU_Init. Entries in an unowned table can contain arbitrary bits.
+    for i in 0..512 {
+        Mmio.store(MAP_MMU + (i.to_u32() << 2u32), MAP_INVALID)
+    }
+    Mmio.store(MAP_CONNECT, (Mmio.load(MAP_CONNECT) & ~0xf0u32) | 0x20u32)
+    Mmio.store(MAP_USAGE, (Mmio.load(MAP_USAGE) & ~12u32) | 4u32)
+    true
+}
+
+// esp-rs/esp-hal 2332dba esp-hal/src/psram/xtensa/esp32s3.rs
+// config_psram_spi_phases and spi_mem_reg.h CACHE_SCTRL, SRAM_CMD,
+// SRAM_D{R,W}_CMD and SPI_SMEM_DDR. MR0 fixed latency, 8 dummy bits
+// on writes and 18 on reads, 32-bit address, 16-bit commands, no swap.
+priv fn map_phases() -> bool needs { Mmio } {
+    let ctrl = (7u32 << 22u32) | (3u32 << 20u32) | (31u32 << 14u32) |
+        (17u32 << 6u32) | 0x39u32
+    Mmio.store(MAP_SPI + 0x40u32, ctrl)
+    Mmio.store(MAP_SPI + 0x44u32, 0x7c0000u32)
+    Mmio.store(MAP_SPI + 0x48u32, 0xf0000000u32)
+    Mmio.store(MAP_SPI + 0x4cu32, 0xf0008080u32)
+    let ddr = MAP_SPI + 0xe4u32
+    Mmio.store(ddr, (Mmio.load(ddr) & ~15u32) | 3u32)
+    // CACHE_FCTRL.CACHE_REQ_EN gates SPI0 cache requests.
+    let req = MAP_SPI + 0x3cu32
+    Mmio.store(req, Mmio.load(req) | 1u32)
+    Mmio.load(MAP_SPI + 0x40u32) == ctrl &&
+        Mmio.load(MAP_SPI + 0x44u32) == 0x7c0000u32 &&
+        Mmio.load(MAP_SPI + 0x48u32) == 0xf0000000u32 &&
+        Mmio.load(MAP_SPI + 0x4cu32) == 0xf0008080u32 &&
+        (Mmio.load(ddr) & 15u32) == 3u32 && (Mmio.load(req) & 1u32) != 0u32
+}
+
+// First and last aligned word of each page then the remaining aligned
+// powers of two. Write all markers before reading any to detect aliasing.
+priv fn map_markers(write: bool) -> bool needs { Mmio } {
+    for i in 0..270 {
+        let n = i.to_u32()
+        let offset = if i < 256 {
+            ((n >> 1u32) << 16u32) | ((n & 1u32) * 65532u32)
+        } else {
+            4u32 << (n & 15u32)
+        }
+        let addr = MAP_BASE + offset
+        let pattern = 0xa55a3cc3u32 ^ offset
+        if write {
+            Mmio.store(addr, pattern)
+        } else if Mmio.load(addr) != pattern { return false }
+    }
+    true
+}
+
+/// Map the 8 MiB returned by psram_probe exactly once during esp-rt CPU0
+/// startup. Reserve all PSRAM, both caches and MSPI. CPU1, interrupts and
+/// DMA must remain idle. Do not call from XIP or reuse the SPI1 probe
+/// afterwards. Reset on failure before another attempt. Success leaves
+/// CPU0 with a cached DBUS window and overwrites 270 test words.
+@export("esp32s3_psram_map")
+pub fn psram_map(bytes: i32, polls: i32) -> i32 needs { Mmio } {
+    if bytes != 8388608 || polls < 1 || polls > 65535 { return -1 }
+    // spi_mem_reg.h CORE_CLK_SEL, SMEM_AC and SRAM_CLK. Require the
+    // SPI1 probe's CS hold, setup, delay and divider. SMEM_AC bit 16
+    // selects the ECC encoding. The default region covering this die
+    // enables ECC separately via SYSCON_SRAM_ACE0_ATTR bit 8. See
+    // v6.0.2 syscon_reg.h and esp_psram_impl_octal.c s_configure_psram_ecc.
+    if (Mmio.load(MAP_SPI + 0xecu32) & 3u32) != 0u32 ||
+        (Mmio.load(0x60026058u32) & 0x100u32) != 0u32 ||
+        (Mmio.load(MAP_SPI + 0xdcu32) & 0x7e010fffu32) != 0x0400018fu32 ||
+        (Mmio.load(MAP_SPI + 0x50u32) & 0x80ffffffu32) != 0x30103u32 { return -4 }
+    let owner = Mmio.load(MAP_OWNER)
+    if owner == 0u32 {
+        if !map_cold_cache() { return -5 }
+    } else if owner != 0xffffffu32 || Mmio.load(MAP_CACHE) != 1u32 { return -5 }
+    if (Mmio.load(MAP_SYSTEM) & 12u32) != 4u32 ||
+        (Mmio.load(MAP_CONNECT) & 0xf0u32) != 0x20u32 ||
+        (Mmio.load(MAP_USAGE) & 12u32) != 4u32 ||
+        (Mmio.load(MAP_CACHE + 0x128u32) & 2u32) != 0u32 { return -5 }
+
+    // extmem_reg.h DCACHE_PRELOAD_CTRL and DCACHE_AUTOLOAD_CTRL.
+    // Reject active users, PSRAM aliases and occupied target pages.
+    if (Mmio.load(MAP_CACHE + 0x40u32) & 3u32) != 2u32 ||
+        (Mmio.load(MAP_CACHE + 0x4cu32) & 4u32) != 0u32 ||
+        (Mmio.load(MAP_SYNC) & 7u32) != 0u32 { return -3 }
+    for i in 0..512 {
+        let entry = Mmio.load(MAP_MMU + (i.to_u32() << 2u32))
+        if (entry & MAP_INVALID) == 0u32 && (i < 128 || (entry & MAP_PSRAM) != 0u32) { return -3 }
+    }
+
+    // See esp-hal map_psram and v6.0.2 hal/esp32s3/include/hal/mmu_ll.h.
+    // Close both buses before editing, then open only CPU0 after readback.
+    Mmio.store(MAP_BUS, 3u32)
+    Mmio.store(MAP_CACHE, 0u32)
+    if Mmio.load(MAP_BUS) != 3u32 || Mmio.load(MAP_CACHE) != 0u32 { return -6 }
+    if !map_phases() { return -4 }
+    for i in 0..128 {
+        let page = i.to_u32()
+        Mmio.store(MAP_MMU + (page << 2u32), MAP_PSRAM | page)
+    }
+    for i in 0..128 {
+        let page = i.to_u32()
+        if Mmio.load(MAP_MMU + (page << 2u32)) != (MAP_PSRAM | page) { return -6 }
+    }
+    if !map_sync(1u32, polls) { return -2 }
+    Mmio.store(MAP_CACHE, 1u32)
+    Mmio.store(MAP_BUS, 2u32)
+    if Mmio.load(MAP_CACHE) != 1u32 || Mmio.load(MAP_BUS) != 2u32 {
+        Mmio.store(MAP_BUS, 3u32)
+        return -6
+    }
+    let _ = map_markers(true)
+    if !map_sync(2u32, polls) || !map_sync(1u32, polls) {
+        Mmio.store(MAP_BUS, 3u32)
+        return -2
+    }
+    if !map_markers(false) {
+        Mmio.store(MAP_BUS, 3u32)
+        return -7
+    }
+    MAP_BASE.to_i32()
+}

@@ -1,0 +1,109 @@
+namespace esp32s3_hal
+
+// Conservative subset of allowed(). ESP-IDF v6.0.2 docs/en/api-reference/
+// peripherals/gpio/esp32s3.inc and esp-hal 2332dba esp-metadata/devices/
+// esp32s3/gpio.toml identify straps, USB, flash, PSRAM, JTAG, UART0,
+// crystal and differential clock pads. Board ownership is still required.
+priv fn gpio_can_init(pin: i32) -> bool {
+    allowed(pin) && (pin == 1 || pin == 2 || (pin >= 4 && pin <= 14)
+        || pin == 17 || pin == 18 || pin == 21 || pin == 38)
+}
+
+// ESP32-S3 TRM v1.8 Table 6.12-1, sections 6.10.2, 8.1 and 8.4.
+// Only after boot and release of XTAL_32K, JTAG or differential clocks.
+// GPIO45 straps VDD_SPI at reset. Check GPIO47/48 voltage and pull-ups
+// against the actual chip and board (S3 datasheet v2.2 p.18, notes 3-4).
+priv fn gpio_extended_pad(pin: i32) -> bool {
+    pin == 15 || pin == 16 || (pin >= 39 && pin <= 42)
+        || pin == 45 || pin == 47 || pin == 48
+}
+
+// Call after pad validation. GPIO_FUNCn_IN_SEL_CFG in ESP-IDF v6.0.2
+// soc/esp32s3/register/soc/gpio_reg.h uses a six-bit pad number.
+// Bound the word offset locally, even when the compiler cannot inline the caller.
+priv fn gpio_word_offset(pin: i32) -> u32 {
+    (pin.to_u32() & PAC_GPIO_FUNC0_IN_SEL_MASK) << 2u32
+}
+
+@derive(Copy)
+priv enum GpioMode { Input, PushPull, OpenDrain }
+
+// IDF v6.0.2 components/soc/esp32s3/register/soc/io_mux_reg.h.
+// Select PIN_FUNC_GPIO (1), replace FUN_IE, FUN_PU and FUN_PD.
+// Keep drive strength, input filter and sleep settings unchanged.
+priv fn gpio_mux_config(old: u32, mode: GpioMode, pull: i32) -> u32 {
+    let bias = if pull == 1 { PAC_IO_MUX_FUN_PU_MASK }
+        else if pull == 2 { PAC_IO_MUX_FUN_PD_MASK } else { 0u32 }
+    let input = if mode is .PushPull { 0u32 } else { PAC_IO_MUX_FUN_IE_MASK }
+    let fields = PAC_IO_MUX_MCU_SEL_MASK | PAC_IO_MUX_FUN_IE_MASK
+        | PAC_IO_MUX_FUN_PU_MASK | PAC_IO_MUX_FUN_PD_MASK
+    (old & ~fields) | 0x1000u32 | input | bias
+}
+
+// IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,gpio_reg,io_mux_reg}.h.
+// ENABLE[1]_W1TC disables just this pad. Each pad has one 32-bit matrix,
+// GPIO_PIN and IO_MUX register. Only use on an exclusively owned digital pad.
+priv fn gpio_prepare(pin: i32, mode: GpioMode, pull: i32) needs { Mmio } {
+    let offset = gpio_word_offset(pin)
+    let disable = if pin < 32 { PAC_GPIO_ENABLE_W1TC } else { PAC_GPIO_ENABLE1_W1TC }
+    Mmio.store(disable, mask(pin))
+
+    // IDF v6.0.2 soc/esp32s3/include/soc/gpio_sig_map.h and
+    // esp_hal_gpio/esp32s3/include/hal/gpio_ll.h. SIG_GPIO_OUT_IDX (256),
+    // software enable (bit 10), no inversion of data or enable.
+    let route = PAC_GPIO_FUNC0_OUT_SEL_CFG + offset
+    Mmio.store(route, (Mmio.load(route) & ~MATRIX_OUTPUT_FIELDS) | PAC_GPIO_FUNC0_OEN_SEL_MASK | 256u32)
+    let pad = PAC_GPIO_PIN0 + offset
+    let driver = if mode is .OpenDrain { PAC_GPIO_PIN0_PAD_DRIVER_MASK } else { 0u32 }
+    Mmio.store(pad, (Mmio.load(pad) & ~PAC_GPIO_PIN0_PAD_DRIVER_MASK) | driver)
+    let mux = PAC_IO_MUX_GPIO0 + offset
+    Mmio.store(mux, gpio_mux_config(Mmio.load(mux), mode, pull))
+}
+
+priv fn gpio_set_input(pin: i32, pull: i32) -> i32 needs { Mmio } {
+    if pull < 0 || pull > 2 { return -1 }
+    gpio_prepare(pin, .Input, pull)
+    0
+}
+
+priv fn gpio_set_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 needs { Mmio } {
+    if pull < 0 || pull > 2 { return -1 }
+    if initial < 0 || initial > 1 || open_drain < 0 || open_drain > 1 { return -1 }
+
+    let mode = if open_drain == 1 { GpioMode.OpenDrain } else { GpioMode.PushPull }
+    gpio_prepare(pin, mode, pull)
+    // Preload the latch before ENABLE[1]_W1TS, as in esp-hal 2332dba
+    // gpio/mod.rs Output::new and IDF v6.0.2 esp32s3 gpio_reg.h.
+    let _ = write(pin, initial)
+    let enable = if pin < 32 { PAC_GPIO_ENABLE_W1TS } else { PAC_GPIO_ENABLE1_W1TS }
+    Mmio.store(enable, mask(pin))
+    0
+}
+
+/// Pull values are 0 for floating, 1 for up and 2 for down.
+@export("esp32s3_gpio_input")
+pub fn gpio_input(pin: i32, pull: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(pin) { return -1 }
+    gpio_set_input(pin, pull)
+}
+
+/// A high initial level releases an open-drain output. Keep its input enabled.
+@export("esp32s3_gpio_output")
+pub fn gpio_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(pin) { return -1 }
+    gpio_set_output(pin, initial, open_drain, pull)
+}
+
+/// The caller has reserved this pad and checked the post-boot restrictions.
+@export("esp32s3_gpio_claim_input")
+pub fn gpio_claim_input(pin: i32, pull: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(pin) && !gpio_extended_pad(pin) { return -1 }
+    gpio_set_input(pin, pull)
+}
+
+/// The caller also guarantees that driving this line is electrically safe.
+@export("esp32s3_gpio_claim_output")
+pub fn gpio_claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 needs { Mmio } {
+    if !gpio_can_init(pin) && !gpio_extended_pad(pin) { return -1 }
+    gpio_set_output(pin, initial, open_drain, pull)
+}
