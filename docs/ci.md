@@ -24,11 +24,12 @@ export BLOOD_OFFLINE=1 BLOOD_CACHE_DIR="$work/cache"
 ## Host and Xtensa checks
 
 Choose **CI** and **Run workflow**, select `main`, and enable **native**.
-This job uses a macOS 15 ARM64 runner. It checks out
+After the offline checks pass, the macOS 15 ARM64 job tests the commit
+that was on `main` when you started the run. It checks out
 [esp-tools](https://github.com/esp-blood/esp-tools) at [tools.rev](../tools.rev).
-For a private dependency, set the `ESP_BLOOD_READ` Actions secret to a
-token with read-only contents access to that repository.
-Checkout does not persist credentials.
+
+The job uses the built-in read-only token to fetch the pinned public
+sources. No custom secret is required. Checkout does not persist credentials.
 
 To run locally, check out that revision in `../esp-tools`. Use Apple Silicon
 macOS with Xcode command line tools, Homebrew, and network access.

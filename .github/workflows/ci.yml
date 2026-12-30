@@ -62,6 +62,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
           path: esp-hal
       - name: Read the SDK's tools revision
         id: tools
@@ -76,7 +77,6 @@ jobs:
         with:
           repository: esp-blood/esp-tools
           ref: ${{ steps.tools.outputs.revision }}
-          token: ${{ secrets.ESP_BLOOD_READ || github.token }}
           persist-credentials: false
           path: esp-tools
       - name: Set disposable paths

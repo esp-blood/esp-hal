@@ -32,7 +32,7 @@ compiler revisions, tool versions and results for each relevant check.
    rights, history and source archive. Exclude private files, tool caches,
    generated firmware, captures and credentials.
 5. Document known limits and any skipped checks in the release notes.
-   Keep the candidate private pending the owner's publication decision.
+   Check the tag against the reviewed commit before creating a release.
 
 ## Hardware qualification
 

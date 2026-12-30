@@ -13,3 +13,4 @@ ts	phase	decision	why	evidence	result
 2026-12-30T13:04:49Z	hal	Reserve octal PSRAM for CPU0 after probe	Separate SPI1 access from mapped operation	docs/psram-map.md	Host fault injection and all 128 pages checked. Full RAM probe results live in demos
 2026-12-30T13:53:49Z	scope	Maintain the ESP32-S3 native HAL and its runtime packages	Allow independent review and versioning	AGENTS.md	Use a separate repository and verification procedure
 2026-12-30T15:12:35Z	tools	Pin esp-tools and run shared commands in host Blood	Use one image builder and verifier across SDK consumers while keeping the target compiler separate	docs/standalone.md	The hello image matched its ELF and reached the UART greeting and return loop in QEMU
+2026-12-30T15:35:30Z	release	Prepare the source-only v0.1.0-alpha prerelease	Publish an experimental ESP32-S3 release with explicit scope and attribution	LICENSE.md and THIRD_PARTY.md	Original source under MIT OR Apache-2.0 with separate third-party terms

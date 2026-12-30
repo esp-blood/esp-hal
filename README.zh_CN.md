@@ -8,23 +8,25 @@
   <a href="README.md">English</a>
 </p>
 
-**esp-blood/esp-hal** 为 [Blood 语言](https://github.com/anomalyco/blood) 提供实验性的硬件抽象层和运行时。
-ESP32-S3 的 ROM 将程序加载到片内 RAM，运行时初始化 CPU0 并调用 `blood_main`。
-独立构建无需安装 ESP-IDF。
+**esp-blood/esp-hal** 为 [Blood 语言](https://github.com/anomalyco/blood) 提供 ESP32-S3 裸机硬件抽象层（HAL）和运行时。
+无需开发板或 ESP-IDF，即可构建串口程序并在 QEMU 中启动。
+模拟的 ROM 将程序加载到片内 RAM，随后运行时初始化 CPU0 并调用 `blood_main`。
 
-> **私有源码候选版 · v0.1.0-alpha**
+> **源码预览版 · v0.1.0-alpha**
+>
 > 当前目标为 ESP32-S3 CPU0（Xtensa），编译器引导脚本需在搭载 Apple 芯片的 Mac 上运行。
-> 接口可能变动。请遵守[现行条款](LICENSE.md)，暂勿公开此版本。
+> 接口可能变动。[MIT OR Apache-2.0 双许可](LICENSE.md)。
 
 ## 在 QEMU 中启动串口程序
 
-在搭载 Apple 芯片的 Mac 上准备好 Bash、Xcode 命令行工具和 Homebrew，然后进入仓库根目录。
+在搭载 Apple 芯片的 Mac 上准备好 Bash、Git、Xcode 命令行工具和 Homebrew，然后进入仓库根目录。
 请将来源可信、没有本地改动的 [esp-tools](https://github.com/esp-blood/esp-tools) 仓库放在
-`../esp-tools`，使用 [tools.rev](tools.rev) 指定的提交。下方命令会先核对版本，再调用其中的 `esp`。
+`../esp-tools`，使用 [tools.rev](tools.rev) 指定的提交。构建命令会先核对版本，再调用其中的 `esp`。
 
-首次安装请在 Git 仓库外选择尚不存在的缓存目录，预留数 GB 空间。
-[安装脚本](tools/ci/install.sh)会下载并校验主机版 Blood 0.0.27 和乐鑫工具链，
-然后从指定版本的 Blood 0.0.25 派生仓库构建 Xtensa 编译器。以下命令只需执行一次。
+首次安装需要联网并预留数 GB 空间。请将 `ESP_BLOOD_CACHE` 设为 Git 仓库外的绝对路径，
+让[安装脚本](tools/ci/install.sh)创建该目录。若目录已存在，安装会中止。
+脚本会下载并校验主机版 Blood 0.0.27 和乐鑫工具链，然后从指定版本的 Blood 0.0.25
+派生仓库构建 Xtensa 编译器。以下命令只需执行一次。
 
 ```bash
 brew install pixman libgcrypt sdl2-compat glib gettext
@@ -49,10 +51,11 @@ esp verify "$out/image.elf" "$out/image.bin"
 esp qemu "$out/image.elf" "$out/image.bin"
 ```
 
-最后一条命令会检查 ROM 是否只从 Flash 启动一次、UART0 是否只输出一行 `ESP-BLOOD S3 OK`，
-以及 CPU0 是否停在 `__returned`。即使最后一个字节已发送，程序仍可能在返回时出错，检查程序计数器能发现这类问题。
+`esp verify` 比对 ELF 和 ROM 镜像。`esp qemu` 检查是否只从 Flash 启动一次、入口地址是否与 ELF 一致、
+UART0 是否只输出一行 `ESP-BLOOD S3 OK`，以及 CPU0 是否停在 `__returned`。
+即使最后一个字节已发送，程序仍可能在返回时出错，检查程序计数器能发现这类问题。
 
-**`image.bin` 仅供 QEMU 使用。** 镜像从虚拟 Flash 的零偏移开始，写到真机会覆盖引导程序。
+**此处生成的 `image.bin` 仅供 QEMU 使用。** 镜像从虚拟 Flash 的零偏移开始，写到真机的同一位置会覆盖引导程序。
 
 ### 串口输出是怎样实现的
 
@@ -108,8 +111,10 @@ esp run tests/packages host
 
 ## 相关仓库
 
-[esp-pacs](https://github.com/esp-blood/esp-pacs) 生成本仓库收录的寄存器快照。
-[esp-idf](https://github.com/esp-blood/esp-idf) 将 [Blood 静态库](docs/build.md)接入 ESP-IDF 组件。
-运行串口示例无需下载这两个仓库。
+- [esp-pacs](https://github.com/esp-blood/esp-pacs) 生成本仓库收录的寄存器快照。
+- [esp-idf](https://github.com/esp-blood/esp-idf) 将 [Blood 静态库](docs/build.md)链接到 ESP-IDF 组件。
+- [demos](https://github.com/esp-blood/demos) 展示如何在 Watcher 应用中使用本 SDK。
+
+运行串口示例只需本 SDK 和指定版本的工具。更多相关仓库见 [esp-blood 项目索引](https://github.com/esp-blood/esp-blood)。
 
 提交更改前请阅读[贡献指南](CONTRIBUTING.md)和[许可清单](docs/licensing.md)。

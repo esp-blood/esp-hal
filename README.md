@@ -8,28 +8,30 @@
   <a href="README.zh_CN.md">简体中文</a>
 </p>
 
-**esp-blood/esp-hal** is an experimental hardware abstraction layer and
-runtime for the [Blood programming language](https://github.com/anomalyco/blood).
-The ESP32-S3 ROM loads your program into internal RAM. The runtime initializes
-CPU0 and calls `blood_main`. The standalone build needs no ESP-IDF installation.
+**esp-blood/esp-hal** is a bare-metal ESP32-S3 hardware abstraction layer
+(HAL) and runtime for the [Blood programming language](https://github.com/anomalyco/blood).
+Build a console program and boot it in QEMU without a board or ESP-IDF.
+The emulated ROM loads the program into internal RAM. The runtime then
+initializes CPU0 and calls `blood_main`.
 
-> **Private source candidate · v0.1.0-alpha**
-> The current target is ESP32-S3 CPU0 (Xtensa). The compiler bootstrap runs
-> on Apple Silicon macOS. APIs may change. Keep the candidate private under
-> the [current terms](LICENSE.md).
+> **Source preview · v0.1.0-alpha**
+>
+> This release targets ESP32-S3 CPU0 (Xtensa). The compiler bootstrap
+> requires Apple Silicon macOS. APIs may change. [MIT OR Apache-2.0](LICENSE.md).
 
 ## Boot a console program in QEMU
 
-On an Apple Silicon Mac, start at the repository root with Bash, Xcode
-Command Line Tools and Homebrew. Place a clean, trusted checkout of
-[esp-tools](https://github.com/esp-blood/esp-tools) in `../esp-tools`.
-Use the commit in [tools.rev](tools.rev). The commands below check that
-revision before using its `esp` launcher.
+Start in the repository root on an Apple Silicon Mac. You need Bash, Git,
+Xcode Command Line Tools and Homebrew. Place a clean, trusted checkout of
+[esp-tools](https://github.com/esp-blood/esp-tools) in `../esp-tools` at the
+commit in [tools.rev](tools.rev). The build commands check this revision
+before running `esp`.
 
-For a new setup, choose a fresh cache path outside Git and allow several
-GB of free space. The [installer](tools/ci/install.sh) downloads and checks
-Blood 0.0.27 for the host and the Espressif tools, then builds the pinned
-Blood 0.0.25 fork for Xtensa. Run this block once.
+The first installation needs network access and several GB of free space.
+Choose an absolute path outside Git for `ESP_BLOOD_CACHE`. The directory
+must not exist yet. The [installer](tools/ci/install.sh) verifies the host
+Blood 0.0.27 and Espressif downloads, then builds the pinned Blood 0.0.25
+fork for Xtensa. Run this block once.
 
 ```bash
 brew install pixman libgcrypt sdl2-compat glib gettext
@@ -55,12 +57,13 @@ esp verify "$out/image.elf" "$out/image.bin"
 esp qemu "$out/image.elf" "$out/image.bin"
 ```
 
-The last command checks for a single ROM flash boot, one `ESP-BLOOD S3 OK`
-line on UART0 and CPU0 stopped at `__returned`. Checking the program counter
-catches a failure that happens after the last byte leaves the UART.
+`esp verify` compares the ELF with the ROM image. `esp qemu` checks for
+one flash boot, the ELF entry address, one `ESP-BLOOD S3 OK` line on UART0
+and CPU0 stopped at `__returned`. Checking the program counter catches
+failures after the last byte leaves the UART.
 
-**Keep `image.bin` in QEMU.** It starts at virtual flash offset zero. Writing
-it to physical flash would replace the bootloader.
+**Use this `image.bin` only in QEMU.** It starts at virtual flash offset
+zero. Writing it at that offset on a board would replace the bootloader.
 
 ### How the greeting reaches UART0
 
@@ -122,10 +125,12 @@ hardware.
 
 ## Related repositories
 
-[esp-pacs](https://github.com/esp-blood/esp-pacs) generates the register
-snapshot included here. [esp-idf](https://github.com/esp-blood/esp-idf)
-integrates a [Blood static library](docs/build.md) into an ESP-IDF component.
-Neither checkout is required to boot the console example.
+- [esp-pacs](https://github.com/esp-blood/esp-pacs) generates the register snapshot included here.
+- [esp-idf](https://github.com/esp-blood/esp-idf) links a [Blood static library](docs/build.md) into an ESP-IDF component.
+- [demos](https://github.com/esp-blood/demos) includes a Watcher application built with this SDK.
+
+The console example only needs this SDK and the pinned tools.
+See the [esp-blood project index](https://github.com/esp-blood/esp-blood) for related repositories.
 
 Read the [contribution guide](CONTRIBUTING.md) and [license inventory](docs/licensing.md)
 before submitting changes.
