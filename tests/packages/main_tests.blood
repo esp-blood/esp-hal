@@ -1,0 +1,32 @@
+namespace packages
+
+test "change only UART write signedness and reject a stale ABI fixture" {
+    let good = "extern int32_t esp32s3_uart_write(int32_t byte, int32_t polls);"
+    let bad = "extern int32_t esp32s3_uart_write(uint32_t byte, int32_t polls);"
+    assert drift(good)? == bad
+    let stale = try drift(bad)
+    assert stale is .Err(_)
+}
+
+test "collect every service declaration including unused entry points" {
+    let header = "extern \"C\" {\nextern int32_t esp_rtos_wake(uint32_t base, int32_t id);\nextern int32_t esp_rtos_cancel(uint32_t base, int32_t id);\n}"
+    let names = exported(header, "esp_rtos")?
+    assert names.len() == 2
+    assert names[0] == "esp_rtos_wake" && names[1] == "esp_rtos_cancel"
+    for invalid in ["", "extern int32_t esp_alloc_release(void);", "extern int32_t esp_rtos_wake;"] {
+        let result = try exported(invalid, "esp_rtos")
+        assert result is .Err(_)
+    }
+}
+
+test "reject missing or undefined entries, missing region and compiler anchors" {
+    let service = "00000010 T esp_alloc_take\n"
+    let heap = "00000020 T esp_alloc_region\n"
+    let good = "$service$heap"
+    check_symbols(good, ["esp_alloc_take"])?
+    for invalid in [service, heap, "${heap}         U esp_alloc_take\n",
+                    "${good}00000030 T entry_roots\n", "${good}00000030 T services_anchor\n"] {
+        let result = try check_symbols(invalid, ["esp_alloc_take"])
+        assert result is .Err(_)
+    }
+}

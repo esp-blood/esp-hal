@@ -10,28 +10,55 @@ src=$root/esp-hal/esp32s3
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
-if [[ $1 == host ]]; then
+check_hal_host() {
+    ESP=${ESP:-esp}
+    compiler=${ESP_BLOOD_CACHE:-$HOME/Library/Caches/esp-blood-dev}/blood-host/blood
+    export BLOOD_OFFLINE=1 BLOOD_CACHE_DIR="$tmp/cache" BLOOD_STD_STORE="${compiler%/*}/std-store"
+    unset BLOOD_CC BLOOD_LLVM_BIN BLOOD_CPU BLOOD_DB
     "$root/tools/build-library.sh" host esp32s3_hal "$src" regular
-    # Keep host trap diagnostics for both builds. Only the target links real MMIO.
-    python3 -B "$root/tests/hal/stage.py" "$tmp"
+    "$ESP" abi test-stage "$root" "$tmp"
     "$root/tools/build-library.sh" host esp32s3_hal staged bare
-    for profile in regular bare; do
-        echo "Testing $profile ABI with simulated registers"
-        for suite in gpio gpio_init gates matrix timer i2c i2c0 spi spi_dma qspi uart pwm dma adc i2s i2s_level rmt psram psram_map; do
-            cc -std=c11 -Wall -Wextra -Werror -I "$profile" \
-                -include regular/esp32s3_hal.h -include native.h "$root/tests/hal/$suite.c" \
-                "$profile/libesp32s3_hal.a" -o "$suite"
-            "./$suite"
-        done
-    done
-    exit 0
-fi
 
-if [[ $1 == native ]]; then
-    "$root/tools/build-hal.sh" esp32s3 "$tmp" --native
-else
-    "$root/tools/build-hal.sh" esp32s3 "$tmp"
-fi
+    # Link the same independent caller against both archives. Its prefixed
+    # runtime leaves blood_last_trap_code bound to the library under test.
+    cp -R "$root/tests/hal/host" caller
+    (cd caller && "$compiler" build --db "$tmp/db" --emit staticlib --rt-prefix caller \
+        --emit-header caller.h -o caller.a hal_probe)
+    "$ESP" abi imports "$tmp/caller" "$tmp/regular/esp32s3_hal.h" > regular/imports
+    "$ESP" abi imports "$tmp/caller" "$tmp/native.h" > bare/imports
+    diff -u regular/imports bare/imports
+    # Root the full public surface, even the entries outside this ABI probe.
+    local roots=()
+    for op in "${exports[@]}"; do
+        roots+=("-Wl,-u,_esp32s3_$op")
+    done
+    for profile in regular bare; do
+        echo "Checking $profile HAL ABI and register callbacks"
+        cc -Wl,-e,_probe_main,-u,_probe_main "${roots[@]}" caller/caller.a \
+            "$profile/libesp32s3_hal.a" -o "$profile/host"
+        "$profile/host" > "$profile/events"
+        diff -u - "$profile/events" <<'EXPECTED'
+GPIO_IN1
+GPIO_OUT_W1TS
+TIMG1_T1LO
+ok
+EXPECTED
+    done
+
+    # Suite-local names can overlap. Stage the real drivers and one independent
+    # register model per package, retaining the original host process isolation.
+    for suite in gpio gpio_init gates matrix timer i2c i2c0 spi spi_dma qspi uart pwm dma adc i2s i2s_level rmt psram psram_map; do
+        echo "Testing $suite with simulated registers"
+        tests=("$root/tests/hal/$suite.blood")
+        case $suite in
+            gpio|gpio_init|gates|matrix|timer|i2c0|spi|qspi|uart)
+                tests+=("$root/tests/hal/support/trace.blood") ;;
+        esac
+        "$ESP" stage "$src" "$tmp/$suite" --tests "${tests[@]}"
+        (cd "$suite" && "$compiler" test --db "$tmp/$suite-db" --no-color)
+    done
+}
+
 lib=libesp32s3_hal.a
 # Every advertised driver must be present, even if the linker drops unused sections.
 exports=(
@@ -54,6 +81,14 @@ exports=(
     gpio_claim_input gpio_claim_output
     adc_init adc_pad adc_read
 )
+if [[ $1 == host ]]; then
+    check_hal_host
+    exit 0
+elif [[ $1 == native ]]; then
+    "$root/tools/build-hal.sh" esp32s3 "$tmp" --native
+else
+    "$root/tools/build-hal.sh" esp32s3 "$tmp"
+fi
 roots=()
 for op in "${exports[@]}"; do
     grep -Eq "^extern (u?int32_t) esp32s3_$op\\(" esp32s3_hal.h

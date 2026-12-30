@@ -7,7 +7,8 @@ Blood runtime. No hardware is required for the link checks.
 With the pinned Blood and Espressif LLVM installations in the
 [SDK cache](build.md), put the Xtensa GCC 15.2.0 toolchain's `bin` directory
 on `PATH` as shown in [the HAL guide](hal.md#build-and-check). The build
-needs Python 3, the S3 GCC wrapper and Xtensa binutils.
+uses [esp-tools](build.md#select-esp-tools) with host Blood 0.0.27, the
+S3 GCC wrapper and Xtensa binutils.
 The ESP-IDF SDK environment and libraries are unnecessary for this profile.
 
 ```bash
@@ -25,8 +26,9 @@ script and fatal exception handlers for the S3 emulator.
 
 ## How the profile works
 
-The [builder](../tools/build-native-hal.py) compiles a fixed source snapshot
-twice. The first pass obtains the ordinary compiler's declarations.
+The [build script](../tools/build-hal.sh) calls `esp abi hal` to compile
+a fixed source snapshot twice. The first pass obtains the ordinary
+compiler's declarations.
 Only signed and unsigned 32-bit scalar parameters and results qualify.
 The second pass uses [bare callback entries](https://github.com/mutatrum/blood/blob/8521d2dbd97fa33a1e9e7880b8ab32edcc11819b/compiler/llvm/signal_safe_tests.blood)
 in a temporary package. The compiler keeps these symbols hidden. Typed
@@ -35,10 +37,9 @@ each HAL entry and its transitive dependencies and drops the temporary
 root function. No compiler patches, allocator stubs or trap substitutions
 are used.
 
-The [ABI helper](../tools/bare.py) also packages the optional
-[services](standalone.md#native-packages). It localizes the module's
-compiler-generated private helper labels. Callers can opt in to
-`localize_constants=True` in `compile_bare` to localize read-only
+`esp abi compile` packages the optional [services](standalone.md#native-packages).
+It localizes the module's compiler-generated private helper labels.
+Pass `--constants` before the import list to also localize read-only
 `qconst_val_` constants with a 32-digit lowercase hexadecimal suffix.
 SDK modules leave this option off.
 The checker compares the remaining global definitions and imports with

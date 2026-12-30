@@ -1,0 +1,70 @@
+namespace packages
+
+// Use the generated declarations so newly exported service entries must
+// survive section garbage collection even if the firmware never calls them.
+priv fn exported(header: str, stem: str) -> Vec<str> fails { Failure } {
+    let names = Vec.new<str>()
+    for line in std.text.lines(header) {
+        if !line.starts_with("extern ") || line == "extern \"C\" {" { continue }
+        let parts = std.text.splitn(line, "(", 2)
+        let words = std.text.split_whitespace(parts[0])
+        if parts.len() != 2 || words.len() != 3 || !words[2].starts_with("${stem}_") {
+            fail Failure { message: "unexpected declaration in $stem.h: $line" }
+        }
+        names.push(words[2].clone())
+    }
+    if names.is_empty() { fail Failure { message: "no exports for $stem" } }
+    names
+}
+
+priv fn check_symbols(nm: str, exports: Vec<str>) fails { Failure } {
+    let live = Set.new<str>()
+    for line in std.text.lines(nm) {
+        let words = std.text.split_whitespace(line)
+        if words.len() == 3 { live.insert(words[2].clone()) }
+    }
+    for name in exports {
+        if !live.contains(name) { fail Failure { message: "missing service entry $name" } }
+    }
+    if !live.contains("esp_alloc_region") { fail Failure { message: "missing heap region" } }
+    if live.contains("entry_roots") || live.contains("services_anchor") {
+        fail Failure { message: "compiler anchor retained in services image" }
+    }
+}
+
+priv fn target(esp: str, sdk: str, work: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let inputs = "$work/inputs"
+    let out = "$work/out"
+    let build: Vec<str> = [esp.clone(), "build", "--sdk", sdk.clone(), "esp32s3", "services",
+                           "$sdk/tests/rt/services", out.clone()]
+    for service in SERVICES {
+        build.push("--with")
+        build.push(service.clone())
+    }
+    let prepare = build.clone()
+    prepare.push("--prepare")
+    prepare.push(inputs.clone())
+    run(prepare)?
+
+    build.push("--reuse")
+    build.push(inputs.clone())
+    let exports = Vec.new<str>()
+    for service in SERVICES {
+        let stem = std.text.replace(service, "-", "_")
+        let header = std.sys.Fs.read_text("$inputs/$stem/$stem.h")?
+        for name in exported(header, stem)? {
+            exports.push(name.clone())
+            build.push("--root")
+            build.push(name.clone())
+        }
+    }
+    run(build)?
+    let elf = "$out/image.elf"
+    let image = "$out/image.bin"
+    let nm = execute(["xtensa-esp-elf-nm", "-g", "--defined-only", elf.clone()], "")?
+    check_symbols(nm, exports)?
+    run([esp.clone(), "verify", elf.clone(), image.clone()])?
+    run([esp.clone(), "qemu", elf, image, "--expect", "TASK 2 WAKE 00000001 OK"])?
+}

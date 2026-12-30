@@ -1,0 +1,107 @@
+namespace esp32s3_hal
+
+@derive(Copy)
+priv enum PinMode { Input, PushPull, OpenDrain }
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,gpio_reg,
+// io_mux_reg}.h and include/soc/gpio_sig_map.h. Match the complete sequence,
+// including disabling the pad first and preloading the latch before enabling it.
+priv fn check_init(pin: i32, claimed: bool, mode: PinMode, pull: i32, level: i32, seed: u32) {
+    let bit = 1u32 << (pin.to_u32() % 32u32)
+    let offset = pin.to_u32() * 4u32
+    let route = 0x60004554u32 + offset
+    let pad = 0x60004074u32 + offset
+    let mux = 0x60009004u32 + offset
+    let config = (seed & ~0x7380u32) | 0x1000u32
+    if !(mode is .PushPull) { config = config | 0x200u32 }
+    if pull == 1 { config = config | 0x100u32 }
+    if pull == 2 { config = config | 0x80u32 }
+    let driver = if mode is .OpenDrain { 4u32 } else { 0u32 }
+    let set = if pin < 32 { 0x60004008u32 } else { 0x60004014u32 }
+    let clear = if pin < 32 { 0x6000400cu32 } else { 0x60004018u32 }
+    let ops: [BusOp; 9] = [
+        wr(if pin < 32 { 0x60004028 } else { 0x60004034 }, bit),
+        rd(route, seed), wr(route, (seed & ~0xfffu32) | 0x500u32),
+        rd(pad, seed), wr(pad, (seed & ~4u32) | driver),
+        rd(mux, seed), wr(mux, config),
+        wr(if level == 1 { set } else { clear }, bit),
+        wr(if pin < 32 { 0x60004024 } else { 0x60004030 }, bit),
+    ]
+    if mode is .Input {
+        provide { ScriptedMmio(ops[0..7]) } {
+            if claimed { assert gpio_claim_input(pin, pull) == 0 }
+            else { assert gpio_input(pin, pull) == 0 }
+        }
+    } else {
+        let od = if mode is .OpenDrain { 1i32 } else { 0i32 }
+        provide { ScriptedMmio(ops) } {
+            if claimed { assert gpio_claim_output(pin, level, od, pull) == 0 }
+            else { assert gpio_output(pin, level, od, pull) == 0 }
+        }
+    }
+}
+
+test "GPIO validates default and claimed pads and orders input and output setup" {
+    // Exclude straps, USB, JTAG/console, clocks and memory by default.
+    // esp-hal 2332dba esp-metadata/devices/esp32s3/gpio.toml.
+    let pads = [1i32, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 21, 38]
+    // ESP32-S3 TRM v1.8 Table 6.12-1 and sections 8.1 and 8.4.
+    let extra = [15i32, 16, 39, 40, 41, 42, 45, 47, 48]
+    for pin in -1i32..=49i32 {
+        let standard = false
+        let extended = false
+        for pad in pads { if pad == pin { standard = true } }
+        for pad in extra { if pad == pin { extended = true } }
+        for claimed in [false, true] {
+            if !standard && !(extended && claimed) {
+                provide { ScriptedMmio([]) } {
+                    if claimed {
+                        assert gpio_claim_input(pin, 0) == -1
+                        assert gpio_claim_output(pin, 1, 0, 0) == -1
+                    } else {
+                        assert gpio_input(pin, 0) == -1
+                        assert gpio_output(pin, 1, 0, 0) == -1
+                    }
+                }
+                continue
+            }
+            for pull in 0i32..=2i32 {
+                for seed in [0u32, std.u32.MAX] {
+                    check_init(pin, claimed, .Input, pull, 0, seed)
+                    for level in 0i32..=1i32 {
+                        check_init(pin, claimed, .PushPull, pull, level, seed)
+                        check_init(pin, claimed, .OpenDrain, pull, level, seed)
+                    }
+                }
+            }
+        }
+        if extended {
+            // A successful claim must not expand default matrix routing.
+            provide { ScriptedMmio([]) } {
+                assert i2c_route(pin, 4) == -1
+                assert spi_route(4, 5, 6, pin) == -1
+            }
+        }
+    }
+}
+
+test "GPIO rejects invalid pins, levels, drain settings and pulls before MMIO" {
+    provide { ScriptedMmio([]) } {
+        assert gpio_claim_input(std.i32.MIN, 0) == -1
+        assert gpio_claim_output(std.i32.MAX, 1, 1, 0) == -1
+        assert gpio_input(std.i32.MIN, 0) == -1
+        assert gpio_output(std.i32.MAX, 1, 1, 0) == -1
+        for bad in [std.i32.MIN, -1, 2, 3, std.i32.MAX] {
+            assert gpio_output(38, bad, 1, 0) == -1
+            assert gpio_output(38, 1, bad, 0) == -1
+            assert gpio_claim_output(45, bad, 1, 0) == -1
+            assert gpio_claim_output(47, 1, bad, 0) == -1
+            if bad != 2 {
+                assert gpio_claim_input(15, bad) == -1
+                assert gpio_claim_output(42, 1, 1, bad) == -1
+                assert gpio_input(1, bad) == -1
+                assert gpio_output(1, 1, 1, bad) == -1
+            }
+        }
+    }
+}

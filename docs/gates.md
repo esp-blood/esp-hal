@@ -39,6 +39,6 @@ and its [group reset](https://github.com/espressif/esp-idf/blob/7101770dc6db2667
 also changes watchdog state. A single channel owner cannot assume control
 of the group.
 
-The [host test](../tests/hal/gates.c) checks register addresses, ordering,
+The [host test](../tests/hal/gates.blood) checks register addresses, ordering,
 unrelated bits and failed readbacks using fake registers. It cannot verify
 clock behavior, reset pulse timing, or electrical effects on the board.

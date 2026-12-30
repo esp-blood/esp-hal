@@ -1,0 +1,64 @@
+namespace runtime
+
+priv const CC: str = "xtensa-esp32s3-elf-gcc"
+priv const RT: str = "esp-rt/esp32s3"
+priv const USAGE: str = "usage: esp run tests/runtime [layout|faults]"
+
+priv struct Failure { message: str }
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+priv fn capture(program: str, args: [str]) -> str
+    needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let cmd = command(program, args)
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Failure { message: "$program ${args[0]} failed (${out.status})\n${out.stdout}" }
+    }
+    out.stdout
+}
+
+priv fn run(program: str, args: [str])
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    std.sys.Stdio.write_out(capture(program, args)?)?
+}
+
+priv fn suite() needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? "all"
+    if mode == "--help" && std.sys.Env.arg(1) is .None {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return
+    }
+    if std.sys.Env.arg(1) is .Some(_) || (mode != "layout" && mode != "faults" && mode != "all") {
+        fail Failure { message: USAGE }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("runtime")
+    let tmp = std.os.temp_name(std.sys.temp_dir(), "runtime", pid, nonce)
+    std.sys.Fs.create_dir_mode(tmp, 0o700)?
+    defer std.sys.Fs.remove_tree(tmp)?
+    run(CC, ["-c", "$RT/start.S", "-o", "$tmp/start.o"])?
+    if mode != "faults" { layout(tmp)? }
+    if mode != "layout" {
+        let .Some(esp) = std.sys.Env.var("ESP") else {
+            fail Failure { message: "ESP is unset, run via esp run tests/runtime" }
+        }
+        if mode == "all" { boot(esp, tmp)? }
+        faults(esp, tmp)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    try {
+        suite()?
+        0
+    } catch {
+        Failure { message } => { std.sys.Stdio.eprintln("runtime: $message"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("runtime: $path: $kind"); 1 },
+    }
+}

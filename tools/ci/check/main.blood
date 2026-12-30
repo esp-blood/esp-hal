@@ -1,0 +1,78 @@
+namespace check
+
+priv struct Violation { detail: str }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Violation } {
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed {} => fail Violation { detail: "$path is not UTF-8" },
+        _ => ?,
+    }
+}
+
+priv fn revision(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Violation } {
+    let file = read(path)?
+    let hash = file.strip_suffix("\n") ?? file.clone()
+    let valid = hash.len() == 40
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { valid = false }
+    }
+    if !valid { fail Violation { detail: "$path must contain one lowercase commit hash" } }
+}
+
+priv fn check_file(path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Violation } {
+    let name = path.ascii_lower_str()
+    if name.ends_with(".py") || name.ends_with(".pyw") ||
+        name.ends_with(".c") || name.ends_with(".h") {
+        fail Violation { detail: "$path is outside the native Blood source policy" }
+    }
+    let shell = name.ends_with(".sh") || name.ends_with(".bash")
+    if shell || name.ends_with(".yml") || name.ends_with(".yaml") {
+        for line in read(path)?.replace("\\\n", " ").split("\n") {
+            let destination = line.split("<<")[0].trim_end().replace("\"", "")
+            if line.contains("<<") && (destination.ends_with(".c") || destination.ends_with(".h")) {
+                fail Violation { detail: "$path contains embedded C source" }
+            }
+            if line.contains("python") && (line.contains("<<") || line.contains(" -c") ||
+                line.starts_with("#!") || line.trim().starts_with("shell:")) {
+                fail Violation { detail: "$path contains inline Python" }
+            }
+        }
+    }
+    if shell {
+        let cmd = std.sys.command("bash")
+        for arg in ["-n", "--", path.clone()] { std.sys.arg(mut cmd, arg) }
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status != std.sys.Exit.Code(0) {
+            fail Violation { detail: "$path failed bash -n\n${result.stderr}" }
+        }
+    }
+}
+
+priv fn walk(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Violation } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = if dir == "." { entry.name.clone() } else { "$dir/${entry.name}" }
+        if entry.kind is .Dir {
+            if path == "private" || path == ".local" || path == "out" || path == "artifacts" { continue }
+            match entry.name {
+                ".git" | ".blood" | ".cache" | ".venv" | "build" | "managed_components" => continue,
+                _ => walk(path)?,
+            }
+        } else {
+            check_file(path)?
+            if path.starts_with("esp-") && entry.name == "package.blood" { package_ffi(dir)? }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        revision("tools.rev")?
+        walk(".")?
+        std.sys.Stdio.write_out("Checked revisions, source files and shell syntax\n")?
+        0
+    } catch {
+        Violation { detail } => { std.sys.Stdio.eprintln(detail); 1 },
+        e => { std.sys.Stdio.eprintln("$e"); 1 },
+    }
+}

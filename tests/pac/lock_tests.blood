@@ -1,0 +1,43 @@
+namespace pac_lock
+
+priv const REV: str = "0123456789abcdef0123456789abcdef01234567"
+priv const ABC_SHA: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+test "require exact lock bytes and the digest of the complete snapshot" {
+    let raw = "esp-pacs $REV\npac.blood $ABC_SHA\n"
+    let pin = locked(raw, "abc")?
+    assert pin.revision == REV
+    assert pin_text(pin) == raw
+    assert (try locked(raw, "abc\n")).is_err()
+    assert (try locked([255u8], "abc")).is_err()
+    for bad in ["$raw\n", raw.trim(), raw.replace("\n", "\r\n"), raw.replace("esp-pacs", "esp-git"),
+                raw.replace(REV, REV.replace("a", "A")), raw.replace(ABC_SHA, ABC_SHA.replace("a", "A")),
+                raw.replace(REV, "HEAD"), raw.replace(ABC_SHA, REV)] {
+        assert (try locked(bad, "abc")).is_err()
+    }
+}
+
+test "updates require a trusted local source and a full lowercase commit" {
+    assert (try parse(["--update", REV])).is_err()
+    assert (try parse(["--source"])).is_err()
+    assert (try parse(["--source", "--blood"])).is_err()
+    assert (try parse(["--unknown"])).is_err()
+    for rev in ["", "HEAD", "0123456", REV.replace("a", "A"), "$REV~1"] {
+        assert (try parse(["--source", "src", "--update", rev.clone()])).is_err()
+    }
+    let opts = parse(["--update=$REV", "--blood", "--source", "path with spaces"])?
+    assert opts.blood && opts.source == "path with spaces" && opts.update == REV
+}
+
+test "host suite references every declared register and rejects partial matches" {
+    let first = "priv const PAC_A: u32 = 0x0000000au32"
+    let other = "priv const PAC_B_2: u32 = 0xabcdef01u32"
+    let suite = assertions("// generated\n$first\n$other\n")?
+    assert suite.contains("assert PAC_A == 0x0000000au32\n")
+    assert suite.contains("assert PAC_B_2 == 0xabcdef01u32\n")
+    assert (try assertions("// empty\n")).is_err()
+    for bad in [" $other", "$other ", "$other\r", "$other$other", other.replace("PAC_B", "x"),
+                other.replace("B", "-"), other.replace("ab", "A"), other.replace("ab", "gg")] {
+        assert (try assertions("$first\n$bad\n")).is_err()
+    }
+}

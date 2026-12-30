@@ -21,12 +21,37 @@ concurrency:
 jobs:
   offline:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    env:
+      BLOOD_OFFLINE: '1'
+      BLOOD_JOBS: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - run: python3 tools/ci/check.py
+      - name: Install Blood 0.0.27
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -qfsSL --proto '=https' --retry 3 \
+            https://github.com/anomalyco/blood/releases/download/v0.0.27/blood-0.0.27-linux-x86_64.tar.gz \
+            -o blood.tar.gz
+          echo 'cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a  blood.tar.gz' | sha256sum --check -
+          mkdir blood-host
+          tar -xzf blood.tar.gz -C blood-host
+          echo "$RUNNER_TEMP/blood-host" >> "$GITHUB_PATH"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+      - name: Check source files and revisions
+        run: |
+          (cd tools/ci/check && blood build --db "$RUNNER_TEMP/check-db" -o "$RUNNER_TEMP/check" check.main)
+          "$RUNNER_TEMP/check"
+      - name: Verify the ESP32-S3 register snapshot
+        run: |
+          (
+            cd tests/pac
+            blood test --db "$RUNNER_TEMP/pac-db" --no-color
+            blood build --db "$RUNNER_TEMP/pac-db" -o "$RUNNER_TEMP/pac" pac_lock.main
+          )
+          "$RUNNER_TEMP/pac"
 
   native:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.native
@@ -38,11 +63,27 @@ jobs:
         with:
           persist-credentials: false
           path: esp-hal
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - name: Read the SDK's tools revision
+        id: tools
+        run: |
+          revision=$(cat esp-hal/tools.rev)
+          if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Expected a full commit hash in esp-hal/tools.rev" >&2
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          python-version: '3.12'
+          repository: esp-blood/esp-tools
+          ref: ${{ steps.tools.outputs.revision }}
+          token: ${{ secrets.ESP_BLOOD_READ || github.token }}
+          persist-credentials: false
+          path: esp-tools
       - name: Set disposable paths
         run: |
+          echo "$GITHUB_WORKSPACE/esp-tools/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/toolchain/blood-host" >> "$GITHUB_PATH"
+          echo "ESP=$GITHUB_WORKSPACE/esp-tools/bin/esp" >> "$GITHUB_ENV"
           echo "ESP_BLOOD_CACHE=$RUNNER_TEMP/toolchain" >> "$GITHUB_ENV"
       - name: Install QEMU runtime libraries
         run: brew install pixman libgcrypt sdl2-compat glib gettext

@@ -1,0 +1,4 @@
+Package {
+    name: "check"
+    caps: [.Fs, .Process, .Stdio]
+}

@@ -97,8 +97,8 @@ are cleared if the stop failed.
   signal and selector headers are cited beside their uses.
 - [esp-hal I2S master v2](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/i2s/master/low_level/v2.rs)
   provides the standard-mode and transmitter reference.
-- `./tests/check-hal.sh host` exercises the [simulated bus](../tests/hal/i2s.c)
-  and [input level tests](../tests/hal/i2s_level.c) in both ABI profiles.
+- `./tests/check-hal.sh host` exercises the [simulated bus](../tests/hal/i2s.blood)
+  and [input level tests](../tests/hal/i2s_level.blood) with mock memory access.
   `./tests/check-hal.sh esp32s3` and
   `./tests/check-hal.sh native` check target archives and link closure.
   These checks cannot establish oscillator frequency, on-wire ordering,

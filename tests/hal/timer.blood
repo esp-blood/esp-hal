@@ -1,0 +1,98 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,timer_group_reg}.h.
+// TIMG1/T1 starts one 0x24-byte channel past the group base.
+priv const CONFIG: u32 = 0x60020024u32
+priv const LOW: u32 = CONFIG + 4
+priv const HIGH: u32 = CONFIG + 8
+priv const UPDATE: u32 = CONFIG + 12
+priv const LOAD_LO: u32 = CONFIG + 24
+priv const LOAD_HI: u32 = CONFIG + 28
+priv const LOAD: u32 = CONFIG + 32
+priv const ENABLED: u32 = 0x60020070u32
+priv const RAW: u32 = 0x60020074u32
+priv const BUSY: u32 = 1u32 << 31u32
+
+test "TIMG1 rejects invalid divisors and in-use channels before setup" {
+    provide { ScriptedMmio([]) } {
+        for divider in [-2147483648i32, 1, 65537, 2147483647] {
+            assert timer_start(divider) == -1
+        }
+    }
+    for config in [BUSY, 1u32 << 10u32] {
+        provide { ScriptedMmio([rd(CONFIG, config)]) } { assert timer_start(2) == -3 }
+    }
+    provide { ScriptedMmio([rd(CONFIG, 0), rd(ENABLED, 2)]) } {
+        assert timer_start(2) == -3
+    }
+    provide { ScriptedMmio([rd(CONFIG, 0), rd(ENABLED, 0), rd(RAW, 2)]) } {
+        assert timer_start(2) == -3
+    }
+    provide { ScriptedMmio([rd(CONFIG, 0), rd(ENABLED, 0), rd(RAW, 0), rd(UPDATE, BUSY)]) } {
+        assert timer_start(2) == -3
+    }
+}
+
+test "TIMG1 preserves reserved bits and resets the prescaler after setting the divisor" {
+    // timer_group_struct.h bit 12 resets the prescaler. Unrelated IRQs stay active.
+    for divider in [2i32, 80, 65535, 65536] {
+        let setup = 0x40000855u32 | ((divider.to_u32() & 0xffffu32) << 13u32)
+        provide { ScriptedMmio([
+            rd(CONFIG, 0x3ffffa55), rd(ENABLED, 5), rd(RAW, 5), rd(UPDATE, 0),
+            wr(CONFIG, setup), wr(CONFIG, setup | (1u32 << 12u32)),
+            wr(LOAD_HI, 0), wr(LOAD_LO, 0), wr(LOAD, 1), wr(CONFIG, setup | BUSY),
+        ]) } { assert timer_start(divider) == 0 }
+    }
+}
+
+test "TIMG1 stop is idempotent and leaves an armed alarm alone" {
+    provide { ScriptedMmio([rd(CONFIG, 0xc00a0855), wr(CONFIG, 0x400a0855)]) } {
+        assert timer_stop() == 0
+    }
+    provide { ScriptedMmio([rd(CONFIG, 0x400a0855)]) } { assert timer_stop() == 0 }
+    provide { ScriptedMmio([rd(CONFIG, 0xc00a0400)]) } { assert timer_stop() == -3 }
+}
+
+test "TIMG1 capture observes the polling budget and exposes a 54-bit counter" {
+    provide { ScriptedMmio([]) } {
+        assert timer_capture(0) == -1
+        assert timer_capture(65536) == -1
+    }
+    provide { ScriptedMmio([rd(UPDATE, BUSY)]) } { assert timer_capture(1) == -3 }
+    provide { ScriptedMmio([rd(UPDATE, 0), wr(UPDATE, BUSY), rd(UPDATE, BUSY), rd(UPDATE, BUSY)]) } {
+        assert timer_capture(2) == -2
+    }
+    provide { ScriptedMmio([rd(UPDATE, 0), wr(UPDATE, BUSY), rd(UPDATE, BUSY), rd(UPDATE, 0)]) } {
+        assert timer_capture(2) == 0
+    }
+    provide { ScriptedMmio([rd(LOW, 0xffffffff)]) } { assert timer_low() == 0xffffffffu32 }
+    provide { ScriptedMmio([rd(HIGH, 0xffffffff)]) } { assert timer_high() == 0x3fffffu32 }
+    provide { ScriptedMmio([rd(UPDATE, 0), wr(UPDATE, BUSY), rd(UPDATE, 0)]) } {
+        assert timer_capture(65535) == 0
+    }
+    provide { ScriptedMmio([rd(LOW, 0)]) } { assert timer_low() == 0u32 }
+    provide { ScriptedMmio([rd(HIGH, 0x200000)]) } { assert timer_high() == 0x200000u32 }
+}
+
+priv fn check_elapsed(since: u32, ticks: u32, now: u32, result: i32) {
+    provide { ScriptedMmio([rd(UPDATE, 0), wr(UPDATE, BUSY), rd(UPDATE, 0), rd(LOW, now)]) } {
+        assert timer_elapsed(since, ticks, 1) == result
+    }
+}
+
+test "TIMG1 elapsed propagates capture errors and compares ticks across wraparound" {
+    provide { ScriptedMmio([]) } {
+        assert timer_elapsed(1, 1, -1) == -1
+        assert timer_elapsed(1, 1, 2147483647) == -1
+    }
+    provide { ScriptedMmio([rd(UPDATE, BUSY)]) } { assert timer_elapsed(1, 1, 2) == -3 }
+    provide { ScriptedMmio([rd(UPDATE, 0), wr(UPDATE, BUSY), rd(UPDATE, BUSY)]) } {
+        assert timer_elapsed(1, 1, 1) == -2
+    }
+    check_elapsed(77, 0, 77, 1)
+    check_elapsed(77, 9, 85, 0)
+    check_elapsed(77, 9, 86, 1)
+    check_elapsed(0xffffffff, 3, 1, 0)
+    check_elapsed(0xffffffff, 3, 2, 1)
+    check_elapsed(1, 0xffffffff, 0, 1)
+}

@@ -20,10 +20,16 @@ CPU0 and calls `blood_main`. The standalone build needs no ESP-IDF installation.
 
 ## Boot a console program in QEMU
 
-Start at the repository root on an Apple Silicon Mac with Bash, Xcode
-Command Line Tools, Homebrew and Python 3.12. The [installer](tools/ci/install.sh)
-downloads and checks the toolchain, then builds the Xtensa compiler.
-Allow several GB of free space. Run this step once with a new cache path outside a Git checkout.
+On an Apple Silicon Mac, start at the repository root with Bash, Xcode
+Command Line Tools and Homebrew. Place a clean, trusted checkout of
+[esp-tools](https://github.com/esp-blood/esp-tools) in `../esp-tools`.
+Use the commit in [tools.rev](tools.rev). The commands below check that
+revision before using its `esp` launcher.
+
+For a new setup, choose a fresh cache path outside Git and allow several
+GB of free space. The [installer](tools/ci/install.sh) downloads and checks
+Blood 0.0.27 for the host and the Espressif tools, then builds the pinned
+Blood 0.0.25 fork for Xtensa. Run this block once.
 
 ```bash
 brew install pixman libgcrypt sdl2-compat glib gettext
@@ -36,12 +42,17 @@ and boot it from virtual flash. To reuse the cache in another shell, set
 `ESP_BLOOD_CACHE` to the same path and repeat only this block.
 
 ```bash
+set -eo pipefail
+test -x ../esp-tools/bin/esp
+test "$(git -C ../esp-tools rev-parse HEAD)" = "$(cat tools.rev)"
+export ESP="$PWD/../esp-tools/bin/esp"
+export BLOOD="$ESP_BLOOD_CACHE/blood-host/blood"
 tools="$ESP_BLOOD_CACHE/standalone"
-export PATH="$tools/xtensa-esp-elf/bin:$tools/qemu/bin:$tools/esptool/bin:$PATH"
+export PATH="$PWD/../esp-tools/bin:$tools/xtensa-esp-elf/bin:$tools/qemu/bin:$PATH"
 out=$(mktemp -d)
-python3 tools/build_rt.py esp32s3 hello tests/rt/hello "$out"
-python3 tools/verify_rt.py "$out/image.elf" "$out/image.bin"
-python3 tests/rt/qemu.py "$out/image.elf" "$out/image.bin"
+esp build esp32s3 hello tests/rt/hello "$out"
+esp verify "$out/image.elf" "$out/image.bin"
+esp qemu "$out/image.elf" "$out/image.bin"
 ```
 
 The last command checks for a single ROM flash boot, one `ESP-BLOOD S3 OK`
@@ -69,8 +80,9 @@ pub fn boot() -> i32 needs { Console } {
 ```
 
 To adapt the example, keep the service declarations and the typed
-`@c_symbol` reference in the full source. Change the expected UART marker
-in the [QEMU test](tests/rt/qemu.py) if you change the greeting.
+`@c_symbol` reference in the full source. If you change the greeting, pass the new
+line without the final CRLF to [`esp qemu`](docs/standalone.md#build-and-boot)
+with `--expect`.
 
 ## Find a driver or service
 
@@ -89,21 +101,24 @@ the esp-rs references and the [roadmap](docs/roadmap.md) lists planned work.
 
 ## Run the host checks
 
-The installer above includes the host compiler. For host checks alone,
-follow the [host setup](docs/build.md#prepare-a-clean-cache). Run at the
-repository root with `cc` and Python 3.12 on `PATH`.
+Run these commands at the repository root in the same shell.
+For host checks alone, follow the [host setup](docs/build.md#prepare-a-clean-cache)
+and [select esp-tools](docs/build.md#select-esp-tools). You can skip
+the Xtensa compiler and QEMU.
 
 ```bash
+esp run tools/ci/check
 ./tests/check-sdk.sh host
-python3 tests/check-pac.py --blood
+esp run tests/pac --blood
 ./tests/check-hal.sh host
-python3 tests/check-packages.py host
+esp run tests/packages host
 ```
 
-These checks cover the C callback ABI, [register constants](docs/pac.md),
-simulated peripherals and service behavior. See [CI](docs/ci.md) for test
-coverage and [the target suites](docs/standalone.md#run-the-regression-suite)
-for Xtensa and QEMU. Measure electrical behavior and timing separately on hardware.
+The host tests check callbacks and [register constants](docs/pac.md).
+They simulate peripherals and services with Blood mocks. See [CI](docs/ci.md)
+for coverage and [the target suites](docs/standalone.md#run-the-regression-suite)
+for Xtensa and QEMU. Measure electrical behavior and timing separately on
+hardware.
 
 ## Related repositories
 

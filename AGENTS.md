@@ -11,7 +11,12 @@ product-specific configuration. Hardware facts need a source near their use.
 Keep C ABI adapters narrow, with fixed-width types and explicit lifetimes.
 Generate register constants in esp-pacs and refresh the snapshot via the
 [PAC guide](docs/pac.md). Preserve independent test expectations.
-Run `python3 tools/ci/check.py` and the affected [host and native suites](docs/ci.md).
+Use [esp-tools at the pinned revision](docs/build.md#select-esp-tools)
+and Blood 0.0.27 for host tools and mocks. Keep mock services in
+disposable host packages. Use the pinned compiler fork only for Xtensa.
+
+From the SDK root run `esp run tools/ci/check`, `esp run tests/pac`
+and the affected [host and native suites](docs/ci.md).
 For startup or compiler edits, run the complete native suite without ESP-IDF,
 inspect the linked symbols, verify image layout and exercise QEMU.
 Never flash emulator fixtures. Follow the [preview criteria](docs/roadmap.md#source-preview-criteria).

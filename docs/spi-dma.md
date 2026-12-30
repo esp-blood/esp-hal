@@ -65,7 +65,7 @@ user transaction, following [esp-rs esp-hal at 2332dba](https://github.com/esp-r
 document the transaction-driven RX EOF setting and write-one-to-clear flags.
 These sources are design references. The driver has no ESP-IDF dependency.
 
-Run the [HAL checks](hal.md#build-and-check). The [host fixture](../tests/hal/spi_dma.c)
+Run the [HAL checks](hal.md#build-and-check). The [host fixture](../tests/hal/spi_dma.blood)
 scripts register responses, descriptor ownership, FIFO faults, stall paths
 and return to PIO. It cannot verify actual data movement or timing. On
 authorized hardware, verify loopback bytes with guards around all buffers,

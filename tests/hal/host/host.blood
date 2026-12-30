@@ -1,0 +1,42 @@
+namespace hal_probe
+
+extern service Host {
+    fn read(pin: i32) -> i32 = "esp32s3_gpio_read"
+    fn write(pin: i32, level: i32) -> i32 = "esp32s3_gpio_write"
+    fn low() -> u32 = "esp32s3_timer_low"
+    fn trap() -> i32 = "blood_last_trap_code"
+    fn report(line: std.ffi.CStr) -> i32 = "puts"
+}
+
+// Independent ABI probe. Register addresses from ESP-IDF v6.0.2,
+// components/soc/esp32s3/register/soc/{reg_base,gpio_reg,timer_group_reg}.h.
+@export("esp_blood_load32")
+pub fn load(address: u32) -> u32 needs { Host } {
+    if address == 0x60004040u32 {
+        assert Host.report(c"GPIO_IN1") >= 0
+        return 1u32 << 16u32
+    }
+    assert address == 0x60020028u32
+    assert Host.report(c"TIMG1_T1LO") >= 0
+    0xfedcba98u32
+}
+
+@export("esp_blood_store32")
+pub fn store(address: u32, value: u32) needs { Host } {
+    assert address == 0x60004008u32 && value == 1u32 << 21u32
+    assert Host.report(c"GPIO_OUT_W1TS") >= 0
+}
+
+@export("probe_main")
+pub fn run() -> i32 needs { Host } {
+    assert Host.read(-1) == -1
+    assert Host.trap() == 0
+    assert Host.read(48) == 1
+    assert Host.trap() == 0
+    assert Host.write(21, 1) == 0
+    assert Host.trap() == 0
+    assert Host.low() == 0xfedcba98u32
+    assert Host.trap() == 0
+    assert Host.report(c"ok") >= 0
+    0
+}

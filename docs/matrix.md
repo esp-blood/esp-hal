@@ -52,6 +52,6 @@ is indexed by signal. Output routing is indexed by pad.
 [Output enable](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_hal_gpio/esp32s3/include/hal/gpio_ll.h#L539-L565)
 comes from the peripheral with no inversion.
 
-The [host test](../tests/hal/matrix.c) checks exact addresses and ordering,
+The [host test](../tests/hal/matrix.blood) checks exact addresses and ordering,
 reserved-bit preservation, output enable and rejection before any access.
 The test pins are synthetic inputs. Verify routing and timing on hardware.

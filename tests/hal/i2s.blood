@@ -1,0 +1,361 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 chapters 3 and 28, IDF v6.0.2 components/soc/esp32s3/
+// register/soc/{reg_base,system_reg,gdma_reg,i2s_reg,gpio_reg}.h.
+// Only the DMA engine may touch the payload. GDMA IN is not mapped.
+priv const SYSTEM: u32 = 0x600c0018u32
+priv const I2S: u32 = 0x6000f000u32
+priv const TX: u32 = 0x6003f060u32
+priv const MATRIX: u32 = 0x60004554u32
+priv const SRC: u32 = 0x3fc88000u32
+priv const DESC: u32 = 0x3fd00000u32 - 12u32
+
+priv const RAW: u32 = 3
+priv const CONF: u32 = 9
+priv const RX_CLK: u32 = 12
+priv const CLK: u32 = 13
+priv const DIV: u32 = 15
+priv const PDM: u32 = 16
+priv const STATE: u32 = 27
+priv const START: u32 = 4
+priv const UPDATE: u32 = 256
+priv const DONE: u32 = 2
+priv const HUNG: u32 = 8
+priv const LINK: u32 = 8
+priv const PERI: u32 = 18
+priv const PARK: u32 = 1u32 << 23u32
+priv const GO: u32 = 1u32 << 21u32
+priv const STOP: u32 = 1u32 << 20u32
+
+@derive(Copy, Eq)
+priv enum TxMode {
+    Ok, NoMclk, NoGate, NoSync, Stall, Stuck, Fault, Hung, Late, Owned, NoDone, NoEof
+}
+
+@derive(Copy)
+priv struct TxSim {
+    mode: TxMode = .Ok
+    sys: [u32; 4] = [2u32, 64u32, 1u32, 0u32]
+    audio: [u32; 28] = [0u32; 28]
+    dma: [u32; 19] = [0u32; 19]
+    matrix: [u32; 49] = [0xabcdffffu32; 49]
+    desc: [u32; 3] = [0u32; 3]
+    size: u32 = 0
+    reads: u32 = 0
+    writes: u32 = 0
+    syncs: u32 = 0
+    starts: u32 = 0
+    stops: u32 = 0
+    polls: u32 = 0
+    resets: u32 = 0
+    clocks: u32 = 0
+}
+
+priv fn TxSim.new(mode: TxMode) -> TxSim {
+    let h = TxSim { mode }
+    h.audio[STATE] = 1
+    h.audio[PDM] = (1u32 << 25u32) | 5u32
+    h.audio[RX_CLK] = (1u32 << 29u32) | 2u32
+    h.dma[LINK] = PARK
+    h
+}
+
+priv enum TxWord { System(u32), Audio(u32), Dma(u32), Matrix(u32), Descriptor(u32) }
+
+priv fn TxSim.word(h: TxSim, a: u32) -> TxWord {
+    assert (a & 3u32) == 0
+    if a >= SYSTEM && a < SYSTEM + 16u32 { return .System((a - SYSTEM) / 4u32) }
+    if a >= I2S && a < I2S + 112u32 {
+        assert (h.sys[0] & 16u32) != 0 && (h.sys[2] & 16u32) == 0
+        return .Audio((a - I2S) / 4u32)
+    }
+    if a >= TX && a < TX + 76u32 {
+        assert (h.sys[1] & 64u32) != 0 && (h.sys[3] & 64u32) == 0
+        return .Dma((a - TX) / 4u32)
+    }
+    if a >= MATRIX && a < MATRIX + 196u32 { return .Matrix((a - MATRIX) / 4u32) }
+    assert a >= DESC && a < DESC + 12u32
+    .Descriptor((a - DESC) / 4u32)
+}
+
+// EOF may precede TX_DONE. A late error arrives on the final status check.
+priv fn TxSim.poll(mut h: TxSim) -> u32 {
+    h.polls += 1
+    if h.mode is .Stall | .Stuck { return 0 }
+    if h.mode != .NoEof { h.dma[2] = h.dma[2] | 8u32 }
+    if h.mode == .Fault { h.dma[2] = h.dma[2] | 4u32 }
+    if h.mode == .Hung { h.audio[RAW] = h.audio[RAW] | HUNG }
+    if h.mode != .Owned { h.desc[0] = h.desc[0] & 0x7fffffffu32 }
+    h.dma[LINK] = h.dma[LINK] | PARK
+    if h.polls >= 2 {
+        if h.mode != .NoDone { h.audio[RAW] = h.audio[RAW] | DONE }
+        h.audio[STATE] = 1
+    }
+    if h.mode == .Late && h.polls >= 3 { h.dma[2] = h.dma[2] | 16u32 }
+    h.dma[2]
+}
+
+priv fn TxSim.read_word(mut h: TxSim, a: u32) -> u32 {
+    h.reads += 1
+    assert h.reads < 500
+    match h.word(a) {
+        .System(i) => h.sys[i],
+        .Matrix(i) => h.matrix[i],
+        .Descriptor(i) => h.desc[i],
+        .Audio(i) => {
+            if i == CONF && (h.audio[i] & UPDATE) != 0 {
+                h.syncs += 1
+                if h.syncs == 2 && h.mode != .NoSync { h.audio[i] = h.audio[i] & ~UPDATE }
+            }
+            h.audio[i]
+        },
+        .Dma(i) => {
+            if i == 2 && (h.audio[CONF] & START) != 0 { return h.poll() }
+            h.dma[i]
+        }
+    }
+}
+
+priv fn TxSim.audio_write(mut h: TxSim, i: u32, value: u32) {
+    let v = value
+    if i == 6 { h.audio[RAW] = h.audio[RAW] & ~v; return }
+    if i == CLK || i == DIV {
+        // IDF v6.0.2 i2s_ll_tx_set_raw_clk_div requires this coefficient order.
+        let values = [0x24000002u32, 0x200u32, 0x08000200u32, 0x0800020fu32,
+                      0x0800080fu32, 0x080c080fu32, 0x24000009u32]
+        assert h.clocks < 7 && v == values[h.clocks]
+        h.clocks += 1
+    }
+    if i == CONF {
+        if (v & 3u32) != 0 {
+            assert (v & 3u32) == 3 && (v & START) == 0
+            h.resets += 1
+            v = v & ~3u32
+        }
+        if (v & START) != 0 {
+            assert h.starts == 1 && h.audio[RAW] == 0 && h.dma[2] == 0
+            h.audio[STATE] = 0
+        }
+    }
+    h.audio[i] = v
+}
+
+priv fn TxSim.dma_write(mut h: TxSim, i: u32, value: u32) {
+    let v = value
+    if i == 5 { h.dma[2] = h.dma[2] & ~v; return }
+    if i == LINK {
+        assert (v & 0xfffffu32) == (DESC & 0xfffffu32)
+        if (v & GO) != 0 {
+            assert h.dma[PERI] == 3 && h.dma[0] == 12 && h.dma[1] == 4096
+            assert (h.desc[0] >> 31u32) == 1 && h.resets >= 2
+            h.starts += 1
+            v = v & ~GO
+        } else if (v & STOP) != 0 {
+            h.stops += 1
+            assert (h.audio[CONF] & START) == 0
+            if h.mode != .Stuck {
+                h.audio[STATE] = 1
+                v = (v & ~STOP) | PARK
+            }
+        }
+    }
+    h.dma[i] = v
+}
+
+priv fn TxSim.write_word(mut h: TxSim, a: u32, v: u32) {
+    h.writes += 1
+    match h.word(a) {
+        .System(i) => { if i != 0 || h.mode != .NoGate { h.sys[i] = v } },
+        .Matrix(i) => { if i != 10 || h.mode != .NoMclk { h.matrix[i] = v } },
+        .Audio(i) => h.audio_write(i, v),
+        .Dma(i) => h.dma_write(i, v),
+        .Descriptor(i) => {
+            if i == 0 {
+                assert h.desc[1] == SRC && h.desc[2] == 0
+                assert v == (0xc0000000u32 | (h.size << 12u32) | h.size)
+            }
+            h.desc[i] = v
+        }
+    }
+}
+
+priv service TxProbe {
+    fn snapshot() -> TxSim
+    fn inject(hw: TxSim)
+}
+
+priv layer TxFake: Mmio, TxProbe {
+    let state: std.cell.Cell<TxSim> = std.cell.Cell.new(TxSim.new(.Ok))
+    fn snapshot() -> TxSim { state.get() }
+    fn inject(hw: TxSim) { state.set(hw) }
+    fn load(address: u32) -> u32 {
+        let h = state.get()
+        let value = h.read_word(address)
+        state.set(h)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let h = state.get()
+        h.write_word(address, value)
+        state.set(h)
+    }
+}
+
+priv fn check_tx_init() needs { Mmio, TxProbe } {
+    assert i2s_init(2) == 0
+    let h = TxProbe.snapshot()
+    assert h.clocks == 7 && h.syncs == 2 && h.resets == 1
+    assert h.sys[0] == 18 && h.sys[2] == 1
+    assert h.audio[CLK] == 0x24000009 && h.audio[RX_CLK] == 2
+    assert h.audio[DIV] == ((1u32 << 27u32) | (3u32 << 18u32) | (4u32 << 9u32) | 15u32)
+    assert h.audio[11] == ((3u32 << 29u32) | (15u32 << 24u32) | (15u32 << 18u32) |
+        (15u32 << 13u32) | (7u32 << 7u32) | 15u32)
+    assert h.audio[CONF] == 0x8b200 && h.audio[21] == 0x10003 && h.audio[PDM] == 5
+}
+
+test "I2S rejects invalid arguments before MMIO and a gated engine before writes" {
+    provide { TxFake } {
+        assert i2s_init(0) == -1 && i2s_init(65536) == -1
+        assert i2s_route(1, 1, 2, 4) == -1 && i2s_route(1, 2, 4, 46) == -1
+        assert i2s_write(SRC, 0, DESC, 1) == -1
+        assert i2s_write(SRC, 6, DESC, 1) == -1
+        assert i2s_write(SRC, 4096, DESC, 1) == -1
+        assert i2s_write(SRC + 1u32, 4, DESC, 1) == -1
+        assert i2s_write(SRC, 4, DESC + 4u32, 1) == -1
+        assert i2s_write(SRC, 4, SRC, 1) == -1
+        assert i2s_write(0xfffffffcu32, 4, DESC, 1) == -1
+        assert i2s_write(SRC, 4, DESC, -1) == -1
+        assert TxProbe.snapshot().reads == 0 && TxProbe.snapshot().writes == 0
+        assert i2s_route(1, 2, 4, 16) == -3
+        assert i2s_write(SRC, 4, DESC, 1) == -3
+        assert TxProbe.snapshot().writes == 0
+    }
+}
+
+test "I2S initialization checks the gate, update budget and busy receiver" {
+    provide { TxFake } {
+        TxProbe.inject(TxSim.new(.NoGate))
+        assert i2s_init(3) == -3
+        TxProbe.inject(TxSim.new(.NoSync))
+        assert i2s_init(3) == -2
+        assert TxProbe.snapshot().syncs == 3 && TxProbe.snapshot().resets == 0
+        let h = TxSim.new(.Ok)
+        h.sys[0] = 18
+        h.audio[8] = START
+        TxProbe.inject(h)
+        assert i2s_init(2) == -3 && TxProbe.snapshot().writes == 0
+        h.audio[8] = 0
+        TxProbe.inject(h)
+        check_tx_init()
+    }
+}
+
+test "I2S requires TX MCLK and standard PCM before routing or writing" {
+    provide { TxFake } {
+        check_tx_init()
+        let h = TxProbe.snapshot()
+        let clean = h.writes
+        h.audio[RX_CLK] = h.audio[RX_CLK] | (1u32 << 29u32)
+        TxProbe.inject(h)
+        assert i2s_route(10, 11, 12, 16) == -3
+        assert i2s_write(SRC, 4, DESC, 2) == -3
+        assert TxProbe.snapshot().writes == clean
+        h.audio[RX_CLK] = 2
+        h.audio[PDM] = h.audio[PDM] | (1u32 << 25u32)
+        TxProbe.inject(h)
+        assert i2s_route(10, 11, 12, 16) == -3
+        assert i2s_write(SRC, 4, DESC, 2) == -3
+        assert TxProbe.snapshot().writes == clean
+    }
+}
+
+test "I2S verifies MCLK readback and all four matrix signals" {
+    provide { TxFake } {
+        check_tx_init()
+        let h = TxProbe.snapshot()
+        h.mode = .NoMclk
+        TxProbe.inject(h)
+        assert i2s_route(10, 11, 12, 16) == -3
+        h = TxProbe.snapshot()
+        h.mode = .Ok
+        TxProbe.inject(h)
+        assert i2s_route(10, 11, 12, 16) == 0
+        h = TxProbe.snapshot()
+        assert h.matrix[10] == 0xabcdf017u32 && h.matrix[11] == 0xabcdf016u32
+        assert h.matrix[12] == 0xabcdf018u32 && h.matrix[16] == 0xabcdf019u32
+        assert i2s_route(1, 2, 4, 16) == 0
+        h = TxProbe.snapshot()
+        assert h.matrix[1] == 0xabcdf017u32 && h.matrix[2] == 0xabcdf016u32
+        assert h.matrix[4] == 0xabcdf018u32 && h.matrix[16] == 0xabcdf019u32
+    }
+}
+
+priv fn reject_tx(h: TxSim) needs { Mmio, TxProbe } {
+    TxProbe.inject(h)
+    assert i2s_write(SRC, 4, DESC, 2) == -3
+    assert TxProbe.snapshot().writes == h.writes
+}
+
+test "I2S leaves a busy transmitter, DMA or descriptor untouched" {
+    provide { TxFake } {
+        check_tx_init()
+        let h = TxProbe.snapshot()
+        h.audio[CONF] = h.audio[CONF] | START
+        TxProbe.inject(h)
+        assert i2s_route(1, 2, 4, 16) == -3 && i2s_init(2) == -3
+        assert TxProbe.snapshot().writes == h.writes
+        h.audio[CONF] = h.audio[CONF] & ~START
+        h.sys[3] = 64
+        reject_tx(h)
+        h.sys[3] = 0
+        h.dma[4] = 1
+        reject_tx(h)
+        h.dma[4] = 0
+        h.dma[LINK] = GO | PARK
+        reject_tx(h)
+        h.dma[LINK] = PARK
+        h.desc[0] = 0x80000000u32
+        reject_tx(h)
+    }
+}
+
+priv fn submit_tx(mode: TxMode, size: u32, expected: i32) {
+    provide { TxFake } {
+        TxProbe.inject(TxSim.new(mode))
+        check_tx_init()
+        let h = TxProbe.snapshot()
+        h.size = size
+        h.dma[2] = 0xff
+        h.audio[RAW] = DONE | HUNG
+        h.desc[2] = 0xffffffffu32
+        TxProbe.inject(h)
+        assert i2s_write(SRC, size, DESC, 3) == expected
+        h = TxProbe.snapshot()
+        assert h.starts == 1 && (h.audio[CONF] & START) == 0
+        if expected == 0 { assert h.stops == 0 } else { assert h.stops == 1 }
+        if expected == -5 { assert h.dma[PERI] == 3 }
+        else { assert h.dma[PERI] == 63 && (h.dma[LINK] & PARK) != 0 }
+        if mode is .Stall | .Stuck | .Owned { assert (h.desc[0] >> 31u32) == 1 }
+        if mode is .Stall | .Stuck { assert h.polls == 3 }
+        if mode == .Ok { assert h.polls >= 2 && (h.desc[0] >> 31u32) == 0 }
+    }
+}
+
+test "I2S sends a single frame and a maximum descriptor" {
+    submit_tx(.Ok, 4, 0)
+    submit_tx(.Ok, 4092, 0)
+}
+
+test "I2S aborts on DMA errors, TX hangs, late faults and missing writeback" {
+    submit_tx(.Fault, 8, -4)
+    submit_tx(.Hung, 8, -4)
+    submit_tx(.Late, 8, -4)
+    submit_tx(.Owned, 8, -4)
+}
+
+test "I2S needs both completions and quarantines a stuck outlink" {
+    submit_tx(.NoDone, 8, -2)
+    submit_tx(.NoEof, 8, -2)
+    submit_tx(.Stall, 8, -2)
+    submit_tx(.Stuck, 8, -5)
+}

@@ -60,7 +60,7 @@ transition guarantee.
 
 The implementation follows [esp-hal channel updates](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/ledc/low_level/v2.rs)
 and the [ESP32-S3 clock selector](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_hal_ledc/esp32s3/include/hal/ledc_ll.h#L132-L143).
-The [host test](../tests/hal/pwm.c) simulates all 32 channel and timer pairs,
+The [host test](../tests/hal/pwm.blood) simulates all 32 channel and timer pairs,
 conflicting frequencies, independent completion flags and simultaneous outputs.
 On hardware, measure period, duty at both endpoints and
 midscale, completion timing and idle level. Observe one channel while starting,

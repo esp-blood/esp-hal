@@ -1,0 +1,240 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,spi_reg,
+// system_reg,gpio_reg}.h. SPI3 has its own register bank and clock gate.
+priv const CLK_EN: u32 = 0x600c0018
+priv const RESET: u32 = 0x600c0020
+priv const SPI3: u32 = 1u32 << 16u32
+priv const OUT: u32 = 0x60004554
+priv const CMD: u32 = 0x60025000
+priv const ADDR: u32 = 0x60025004
+priv const CTRL: u32 = 0x60025008
+priv const CLOCK: u32 = 0x6002500c
+priv const USER: u32 = 0x60025010
+priv const USER1: u32 = 0x60025014
+priv const USER2: u32 = 0x60025018
+priv const LEN: u32 = 0x6002501c
+priv const MISC: u32 = 0x60025020
+priv const DMA: u32 = 0x60025030
+priv const ENABLE: u32 = 0x60025034
+priv const CLEAR: u32 = 0x60025038
+priv const RAW: u32 = 0x6002503c
+priv const DATA: u32 = 0x60025098
+priv const SLAVE: u32 = 0x600250e0
+priv const GATE: u32 = 0x600250e8
+priv const UPDATE: u32 = 1u32 << 23u32
+priv const USR: u32 = 1u32 << 24u32
+priv const DONE: u32 = 1u32 << 12u32
+priv const RX_ERR: u32 = 1u32 << 17u32
+priv const TX_ERR: u32 = 1u32 << 18u32
+
+priv fn idle(cmd: u32) -> [BusOp; 3] {
+    [rd(CLK_EN, SPI3), rd(RESET, 0), rd(CMD, cmd)]
+}
+
+priv fn ready(rest: [BusOp]) -> Vec<BusOp> {
+    let ops: Vec<BusOp> = [rd(CLK_EN, SPI3), rd(RESET, 0), rd(CMD, 0), rd(GATE, 3)]
+    for op in rest { ops.push(op) }
+    ops
+}
+
+priv fn init_sequence(mode: i32, first_poll: u32) -> Vec<BusOp> {
+    let idle_high = if mode == 3 { 1u32 << 29u32 } else { 0u32 }
+    [
+        rd(CLK_EN, 1), rd(CLK_EN, 1), wr(CLK_EN, 1 | SPI3), rd(CLK_EN, 1 | SPI3),
+        rd(RESET, 2), wr(RESET, 2 | SPI3), rd(RESET, 2 | SPI3), wr(RESET, 2), rd(RESET, 2),
+        wr(GATE, 3), wr(SLAVE, 0), wr(ENABLE, 0), wr(DMA, 0),
+        wr(CTRL, 15u32 << 18u32), wr(CLOCK, 1u32 << 31u32),
+        wr(MISC, idle_high | 6),
+        wr(USER1, (23u32 << 27u32) | (1u32 << 22u32) | (1u32 << 16u32)),
+        wr(USER, 0), wr(LEN, 0), wr(CMD, UPDATE), rd(CMD, first_poll),
+    ]
+}
+
+test "SPI3 validates modes and budgets before initialization" {
+    provide { ScriptedMmio([]) } {
+        assert qspi_init(0) == -1
+        assert qspi_init_mode(1, 1) == -1
+        assert qspi_init_mode(2, 1) == -1
+        assert qspi_init_mode(3, 65536) == -1
+    }
+    provide { ScriptedMmio(idle(USR)) } { assert qspi_init(1) == -3 }
+    provide { ScriptedMmio([rd(CLK_EN, 0), rd(CLK_EN, 0), wr(CLK_EN, SPI3), rd(CLK_EN, 0)]) } {
+        assert qspi_init(1) == -3
+    }
+}
+
+test "SPI3 resets only its own gate, supports mode 0 and defaults to mode 3" {
+    let mode3 = init_sequence(3, UPDATE)
+    provide { ScriptedMmio(mode3.view_of()) } { assert qspi_init(1) == -2 }
+    provide { ScriptedMmio(init_sequence(0, 0).view_of()) } { assert qspi_init_mode(0, 1) == 0 }
+    mode3.push(rd(CMD, 0))
+    provide { ScriptedMmio(mode3.view_of()) } { assert qspi_init(2) == 0 }
+}
+
+test "SPI3 rejects duplicate pads, invalid pads and routing during UPDATE" {
+    let pins: [i32; 6] = [7, 9, 1, 14, 13, 45]
+    provide { ScriptedMmio([]) } {
+        for i in 0u64..6u64 {
+            let saved = pins[i]
+            for j in 0u64..=i {
+                pins[i] = if j < i { pins[j] } else { std.i32.MAX }
+                assert qspi_route(pins[0], pins[1], pins[2], pins[3], pins[4], pins[5]) == -1
+            }
+            pins[i] = saved
+        }
+        assert qspi_route(45, 9, 1, 14, 13, 4) == -1
+        assert qspi_route(7, 9, 1, 14, 13, 15) == -1
+        assert qspi_route(7, 9, 1, 14, 13, 46) == -1
+    }
+    provide { ScriptedMmio(idle(UPDATE)) } { assert qspi_route(7, 9, 1, 14, 13, 45) == -3 }
+}
+
+// ESP-IDF v6.0.2 soc/esp32s3/include/soc/gpio_sig_map.h. D, Q, WP, HD.
+test "SPI3 hands CS0 to the peripheral last on a low pad or the claimed strap pad" {
+    let signals: [u32; 6] = [66, 68, 67, 70, 69, 71]
+    for cs in [4i32, 45i32] {
+        let pins: [i32; 6] = [7, 9, 1, 14, 13, cs]
+        let ops = ready([])
+        for i in 0u64..6u64 {
+            let output = OUT + 4 * pins[i].to_u32()
+            ops.push(rd(output, 0xffffffff))
+            ops.push(wr(output, 0xfffff000u32 | signals[i]))
+        }
+        provide { ScriptedMmio(ops.view_of()) } { assert qspi_route(7, 9, 1, 14, 13, cs) == 0 }
+    }
+}
+
+test "SPI3 rejects invalid command, address, length, width, index and poll budget without MMIO" {
+    provide { ScriptedMmio([]) } {
+        assert qspi_prepare(-1, 0, 1, 0) == -1
+        assert qspi_prepare(256, 0, 1, 0) == -1
+        assert qspi_prepare(0, -1, 1, 0) == -1
+        assert qspi_prepare(0, 0x1000000, 1, 0) == -1
+        assert qspi_prepare(0, 0, -1, 0) == -1
+        assert qspi_prepare(0, 0, 65, 1) == -1
+        assert qspi_prepare(0, 0, 0, 1) == -1
+        assert qspi_prepare(0, 0, 1, 2) == -1
+        assert qspi_stage(-1, 0) == -1
+        assert qspi_stage(16, 0) == -1
+        assert qspi_send(0) == -1
+        assert qspi_send(65536) == -1
+    }
+}
+
+test "SPI3 repeated writes reject invalid inputs and a busy controller" {
+    provide { ScriptedMmio([]) } {
+        assert qspi_repeat16(256, 0, 0, 1, 1) == -1
+        assert qspi_repeat16(0, -1, 0, 1, 1) == -1
+        assert qspi_repeat16(0, 0, -1, 1, 1) == -1
+        assert qspi_repeat16(0, 0, 65536, 1, 1) == -1
+        assert qspi_repeat16(0, 0, 0, 0, 1) == -1
+        assert qspi_repeat16(0, 0, 0, std.i32.MIN, 1) == -1
+        assert qspi_repeat16(0, 0, 0, 1, 0) == -1
+        assert qspi_repeat16(0, 0, 0, 1, 65536) == -1
+    }
+    provide { ScriptedMmio(idle(USR)) } { assert qspi_repeat16(0, 0, 0, 1, 1) == -3 }
+}
+
+test "SPI3 blocks preparation with CS held, clock off, reset asserted or transfer active" {
+    provide { ScriptedMmio(ready([rd(MISC, 1u32 << 30u32)]).view_of()) } {
+        assert qspi_prepare(0, 0, 0, 0) == -3
+    }
+    provide { ScriptedMmio([rd(CLK_EN, 0)]) } { assert qspi_prepare(0, 0, 0, 0) == -3 }
+    provide { ScriptedMmio([rd(CLK_EN, SPI3), rd(RESET, SPI3)]) } {
+        assert qspi_prepare(0, 0, 0, 0) == -3
+    }
+    provide { ScriptedMmio([rd(CLK_EN, SPI3), rd(RESET, 0), rd(CMD, 0), rd(GATE, 0)]) } {
+        assert qspi_prepare(0, 0, 0, 0) == -3
+    }
+    provide { ScriptedMmio(idle(USR)) } { assert qspi_prepare(0, 0, 0, 0) == -3 }
+}
+
+// ESP32-S3 TRM v1.8 sections 30.5.2, 30.5.8.4 and 30.9. Only the
+// payload can switch to four lanes. Command and address remain single-lane.
+priv fn phases(count: i32, quad: i32) -> u32 {
+    let payload = if count > 0 { 1u32 << 27u32 } else { 0u32 }
+    (3u32 << 30u32) | (3u32 << 6u32) | payload | (quad.to_u32() << 13u32)
+}
+
+priv fn pending(count: i32, quad: i32) -> Vec<BusOp> {
+    let ops = ready([rd(RAW, 0), rd(USER, phases(count, quad))])
+    if count > 0 { ops.push(rd(LEN, (8 * count - 1).to_u32())) }
+    ops
+}
+
+priv fn launch(count: i32, quad: i32, response: [BusOp]) -> Vec<BusOp> {
+    let ops = pending(count, quad)
+    ops.push(wr(CMD, UPDATE))
+    ops.push(rd(CMD, 0))
+    ops.push(wr(DMA, 7u32 << 29u32))
+    ops.push(wr(CMD, USR))
+    for op in response { ops.push(op) }
+    ops
+}
+
+test "SPI3 rejects missing phases, oversized or fractional lengths and latched faults" {
+    provide { ScriptedMmio(ready([rd(RAW, 0), rd(USER, 0)]).view_of()) } {
+        assert qspi_send(1) == -5
+    }
+    let oversized = ready([rd(RAW, 0), rd(USER, phases(1, 1)), rd(LEN, 519)])
+    provide { ScriptedMmio(oversized.view_of()) } { assert qspi_stage(0, 0) == -5 }
+    let partial = ready([rd(RAW, 0), rd(USER, phases(1, 0)), rd(LEN, 8)])
+    provide { ScriptedMmio(partial.view_of()) } { assert qspi_send(1) == -5 }
+    provide { ScriptedMmio(ready([rd(RAW, TX_ERR | DONE)]).view_of()) } {
+        assert qspi_stage(0, 0) == -4
+    }
+}
+
+test "SPI3 times out separately on UPDATE and missing DONE and gives RX error priority" {
+    let stuck = pending(1, 0)
+    stuck.push(wr(CMD, UPDATE))
+    stuck.push(rd(CMD, UPDATE))
+    provide { ScriptedMmio(stuck.view_of()) } { assert qspi_send(1) == -2 }
+    let stalled = launch(4, 1, [rd(CMD, 0), rd(RAW, 0)])
+    provide { ScriptedMmio(stalled.view_of()) } { assert qspi_send(1) == -2 }
+    let faulted = launch(1, 1, [rd(CMD, 0), rd(RAW, RX_ERR | DONE)])
+    provide { ScriptedMmio(faulted.view_of()) } { assert qspi_send(1) == -4 }
+}
+
+priv fn transfer(count: i32, quad: i32) {
+    let words = (count + 3) / 4
+    let command: i32 = if quad == 1 { 255 } else { 2 }
+    let address: i32 = if quad == 1 { 0xffffff } else { 0xa52c01 }
+    let last = if count == 0 { 0u32 } else { (count * 8 - 1).to_u32() }
+    let prepare = ready([
+        rd(MISC, 6), wr(CLEAR, DONE | TX_ERR | RX_ERR), wr(ADDR, address.to_u32() << 8u32),
+        wr(USER2, (7u32 << 28u32) | (1u32 << 27u32) | command.to_u32()), wr(LEN, last),
+    ])
+    for i in 0..words { prepare.push(wr(DATA + (4 * i).to_u32(), 0)) }
+    prepare.push(wr(USER, phases(count, quad)))
+    provide { ScriptedMmio(prepare.view_of()) } {
+        assert qspi_prepare(command, address, count, quad) == 0
+    }
+
+    for i in 0..words {
+        let word = 0xfedcba98u32 + i.to_u32()
+        let remaining = count - 4 * i
+        let keep = if remaining >= 4 { 0xffffffffu32 } else { (1u32 << (8 * remaining).to_u32()) - 1 }
+        let stage = pending(count, quad)
+        stage.push(wr(DATA + (4 * i).to_u32(), word & keep))
+        provide { ScriptedMmio(stage.view_of()) } { assert qspi_stage(i, word) == 0 }
+    }
+    if words < 16 {
+        provide { ScriptedMmio(pending(count, quad).view_of()) } {
+            assert qspi_stage(words, 0) == -1
+        }
+    }
+
+    let send = launch(count, quad, [rd(CMD, USR), rd(RAW, DONE), rd(CMD, 0), rd(RAW, DONE)])
+    provide { ScriptedMmio(send.view_of()) } { assert qspi_send(2) == 0 }
+    provide { ScriptedMmio(ready([rd(RAW, DONE)]).view_of()) } { assert qspi_send(1) == -5 }
+}
+
+test "SPI3 sends a header alone and every single and quad payload up to 64 bytes once" {
+    transfer(0, 0)
+    for count in 1i32..=64i32 {
+        transfer(count, 0)
+        transfer(count, 1)
+    }
+}

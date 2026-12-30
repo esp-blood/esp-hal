@@ -1,0 +1,253 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 §§3.8 and 28.13, IDF v6.0.2 gpio_sig_map.h.
+priv const SYS: u32 = 0x600c0018u32
+priv const I2S: u32 = 0x6000f000u32
+priv const IN: u32 = 0x6003f000u32
+priv const OUT: u32 = 0x6003f060u32
+priv const DIN: u32 = 0x60004154u32 + 25u32 * 4u32
+priv const SRC: u32 = 0x3fcb0000u32
+priv const BUF: u32 = 0x3fcb2000u32
+priv const DESC: u32 = BUF + 4068u32
+priv const PARK_RX: u32 = 1u32 << 24u32
+priv const PARK_TX: u32 = 1u32 << 23u32
+priv const RX: u32 = 8
+priv const TX: u32 = 9
+priv const START: u32 = 4
+priv const UPDATE: u32 = 256
+priv const SHARE: u32 = 1u32 << 27u32
+
+@derive(Copy, Eq)
+priv enum LevelMode {
+    Signal, Constant, Full, BadSync, Stall, Stuck, Short, BadEof, Hung, TxHung,
+    Bus, Owned, WrongRx, WrongTx, NoRx, NoTx
+}
+
+@derive(Copy)
+priv struct LevelSim {
+    mode: LevelMode
+    sys: [u32; 4] = [16u32, 64u32, 0u32, 0u32]
+    audio: [u32; 28] = [0u32; 28]
+    rx: [u32; 19] = [0u32; 19]
+    tx: [u32; 19] = [0u32; 19]
+    buf: [u32; 1023] = [0u32; 1023]
+    din: u32 = 0
+    reads: u32 = 0
+    writes: u32 = 0
+    transfers: u32 = 0
+}
+
+priv fn LevelSim.new(mode: LevelMode) -> LevelSim {
+    let h = LevelSim { mode }
+    h.audio[TX] = 0x8b200
+    h.audio[11] = (3u32 << 29u32) | (15u32 << 24u32) | (15u32 << 18u32) |
+        (15u32 << 13u32) | (7u32 << 7u32) | 15u32
+    h.audio[12] = 2
+    h.audio[13] = 0x24000009
+    h.audio[15] = 0x080c080f
+    h.audio[21] = 0x10003
+    h.audio[27] = 1
+    h.rx[8] = PARK_RX
+    h.tx[8] = PARK_TX
+    h.rx[18] = 63
+    h.tx[18] = 63
+    h.rx[2] = 0x3ff
+    h.tx[2] = 0xff
+    h.audio[3] = 15
+    h
+}
+
+priv enum LevelWord { System(u32), Input(u32), Output(u32), Audio(u32), Din, Buffer(u32) }
+
+priv fn LevelSim.word(h: LevelSim, a: u32) -> LevelWord {
+    assert (a & 3u32) == 0
+    if a >= SYS && a < SYS + 16u32 { return .System((a - SYS) / 4u32) }
+    if a >= IN && a < IN + 76u32 { return .Input((a - IN) / 4u32) }
+    if a >= OUT && a < OUT + 76u32 { return .Output((a - OUT) / 4u32) }
+    if a >= I2S && a < I2S + 112u32 { return .Audio((a - I2S) / 4u32) }
+    if a == DIN { return .Din }
+    assert a >= BUF && a < BUF + 4092u32
+    if a < DESC { assert (h.rx[8] & PARK_RX) != 0 }
+    .Buffer((a - BUF) / 4u32)
+}
+
+priv fn LevelSim.read_word(mut h: LevelSim, a: u32) -> u32 {
+    h.reads += 1
+    assert h.reads < 3000
+    match h.word(a) {
+        .System(i) => h.sys[i],
+        .Input(i) => h.rx[i],
+        .Output(i) => h.tx[i],
+        .Audio(i) => h.audio[i],
+        .Din => h.din,
+        .Buffer(i) => h.buf[i]
+    }
+}
+
+priv fn LevelSim.transfer(mut h: LevelSim) {
+    h.transfers += 1
+    assert h.transfers == 1 && h.din == (128u32 | 15u32)
+    assert h.audio[TX] == (0x8b200u32 | START | SHARE)
+    assert h.audio[RX] == (0x8b208u32 | START)
+    assert h.audio[10] == (h.audio[11] & ~(1u32 << 30u32))
+    assert h.audio[12] == 0x04000009 && h.audio[14] == 0x080c080f
+    assert h.audio[20] == 0x10003 && h.audio[25] == 3584
+    assert h.rx[18] == 3 && h.tx[18] == 3
+    assert h.tx[8] == (DESC & 0xfffffu32) && h.rx[8] == ((DESC + 12u32) & 0xfffffu32)
+    assert h.audio[3] == 0 && h.rx[2] == 0 && h.tx[2] == 0
+    assert h.buf[1017] == (0xc0000000u32 | (4068u32 << 12u32) | 4068u32)
+    assert h.buf[1018] == SRC && h.buf[1019] == 0
+    assert h.buf[1020] == (0x80000000u32 | 4068u32)
+    assert h.buf[1021] == BUF && h.buf[1022] == 0
+
+    // The span must ignore both the left slot and the startup transient.
+    for i in 0u32..896u32 {
+        let left = if (i & 1u32) == 0 { 0x7fffu32 } else { 0x8000u32 }
+        h.buf[i] = left | 0x00050000u32
+    }
+    h.buf[0] = 0x80000000u32
+    if h.mode is .Stall | .Stuck { return }
+    if h.mode == .Signal {
+        h.buf[600] = 0xfff00000u32
+        h.buf[712] = 0x000b0000u32
+    }
+    if h.mode == .Full {
+        h.buf[600] = 0x80000000u32
+        h.buf[712] = 0x7fff0000u32
+    }
+
+    // RX_STOP_MODE=1 can stop at IN_SUC_EOF without RX_DONE.
+    h.audio[3] = match h.mode { .Hung => 7, .TxHung => 10, .Full => 3, _ => 2 }
+    h.tx[2] = if h.mode == .NoTx { 0 } else { 8 }
+    h.rx[2] = match h.mode { .Bus => 10, .NoRx => 0, _ => 2 }
+    h.tx[10] = if h.mode == .WrongTx { DESC + 12u32 } else { DESC }
+    h.rx[10] = if h.mode == .WrongRx { DESC } else { DESC + 12u32 }
+    h.tx[8] = h.tx[8] | PARK_TX
+    h.rx[8] = h.rx[8] | PARK_RX
+    h.buf[1017] = h.buf[1017] & 0x7fffffffu32
+    let length = if h.mode == .Short { 3580u32 } else { 3584u32 }
+    h.buf[1020] = 4068u32 | (length << 12u32)
+    if h.mode != .BadEof { h.buf[1020] = h.buf[1020] | (1u32 << 30u32) }
+    if h.mode == .Owned { h.buf[1020] = h.buf[1020] | (1u32 << 31u32) }
+}
+
+priv fn level_dma_write(mut regs: [u32; 19], i: u32, v: u32, park: u32, mode: LevelMode) {
+    if i == 5 { regs[2] = regs[2] & ~v; return }
+    if i != 8 { regs[i] = v; return }
+    if (v & (park >> 3u32)) != 0 {
+        if mode != .Stuck { regs[8] = regs[8] | park }
+    } else {
+        regs[8] = v & 0xfffffu32
+        if (v & (park >> 2u32)) == 0 { regs[8] = regs[8] | park }
+    }
+}
+
+priv fn LevelSim.write_word(mut h: LevelSim, a: u32, value: u32) {
+    h.writes += 1
+    assert h.writes < 2000
+    match h.word(a) {
+        .System(i) => { h.sys[i] = value },
+        .Din => { h.din = value },
+        .Buffer(i) => { h.buf[i] = value },
+        .Input(i) => level_dma_write(mut h.rx, i, value, PARK_RX, h.mode),
+        .Output(i) => level_dma_write(mut h.tx, i, value, PARK_TX, h.mode),
+        .Audio(i) => {
+            if i == 6 { h.audio[3] = h.audio[3] & ~value; return }
+            let v = value
+            if i == RX || i == TX {
+                v = v & ~3u32
+                if h.mode != .BadSync || i != RX { v = v & ~UPDATE }
+            }
+            h.audio[i] = v
+            if i == TX && (v & START) != 0 { h.transfer() }
+        }
+    }
+}
+
+priv service LevelProbe {
+    fn snapshot() -> LevelSim
+    fn inject(hw: LevelSim)
+}
+
+priv layer LevelFake: Mmio, LevelProbe {
+    let state: std.cell.Cell<LevelSim> = std.cell.Cell.new(LevelSim.new(.Signal))
+    fn snapshot() -> LevelSim { state.get() }
+    fn inject(hw: LevelSim) { state.set(hw) }
+    fn load(address: u32) -> u32 {
+        let h = state.get()
+        let value = h.read_word(address)
+        state.set(h)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let h = state.get()
+        h.write_word(address, value)
+        state.set(h)
+    }
+}
+
+test "I2S level rejects invalid inputs before MMIO and busy resources before writes" {
+    provide { LevelFake } {
+        assert i2s_level(32, SRC, BUF, 1) == -1
+        assert i2s_level(15, SRC, BUF, 0) == -1
+        assert i2s_level(15, SRC + 1u32, BUF, 1) == -1
+        assert i2s_level(15, DESC, BUF, 1) == -1
+        assert i2s_level(15, SRC, 0xfffffffcu32, 1) == -1
+        let h = LevelProbe.snapshot()
+        assert h.reads == 0 && h.writes == 0
+        h.audio[RX] = START
+        LevelProbe.inject(h)
+        assert i2s_level(15, SRC, BUF, 1) == -3 && LevelProbe.snapshot().writes == 0
+        h.audio[RX] = 0
+        h.buf[1020] = 1u32 << 31u32
+        LevelProbe.inject(h)
+        assert i2s_level(15, SRC, BUF, 1) == -3 && LevelProbe.snapshot().writes == 0
+    }
+}
+
+priv fn measure_level(mode: LevelMode, expected: i32) {
+    provide { LevelFake } {
+        LevelProbe.inject(LevelSim.new(mode))
+        assert i2s_level(15, SRC, BUF, 8) == expected
+        let h = LevelProbe.snapshot()
+        if mode == .BadSync { assert h.transfers == 0 } else { assert h.transfers == 1 }
+        if mode == .Stuck {
+            assert h.buf[0] != 0 && (h.rx[8] & PARK_RX) == 0
+        } else {
+            assert h.audio[TX] == 0x8b200 && (h.audio[RX] & START) == 0
+            assert h.tx[18] == 63 && h.rx[18] == 63
+            for i in 0u32..1017u32 { assert h.buf[i] == 0 }
+        }
+    }
+}
+
+test "I2S level measures signed right slots after startup and wipes captured samples" {
+    measure_level(.Signal, 27)
+    measure_level(.Constant, 0)
+    measure_level(.Full, 65535)
+}
+
+test "I2S level times out on lost sync, stalled links and missing completions" {
+    measure_level(.BadSync, -2)
+    measure_level(.Stall, -2)
+    measure_level(.NoRx, -2)
+    measure_level(.NoTx, -2)
+}
+
+test "I2S level leaves samples untouched while DMA is stuck" {
+    measure_level(.Stuck, -5)
+}
+
+test "I2S level rejects corrupt writeback and mismatched descriptor addresses" {
+    measure_level(.Short, -4)
+    measure_level(.BadEof, -4)
+    measure_level(.Owned, -4)
+    measure_level(.WrongRx, -4)
+    measure_level(.WrongTx, -4)
+}
+
+test "I2S level rejects hung RX, hung TX and DMA bus errors" {
+    measure_level(.Hung, -4)
+    measure_level(.TxHung, -4)
+    measure_level(.Bus, -4)
+}

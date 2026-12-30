@@ -68,7 +68,7 @@ settings, input filtering and interrupt configuration. Like
 [esp-hal Output::new](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/gpio/mod.rs#L672-L680),
 it writes the requested initial level before enabling an output.
 
-The [host test](../tests/hal/gpio_init.c) checks every register access for
+The [host test](../tests/hal/gpio_init.blood) checks every register access for
 the 17 default pins and 26 opt-in pins, three pull choices, two register starting patterns,
 one input mode and four output combinations. It also checks rejection
 before register access, including attempts to route the extra pads using

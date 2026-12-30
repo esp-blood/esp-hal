@@ -1,23 +1,47 @@
 # Build a Blood library on Apple Silicon
 
-Use Bash on macOS arm64. The tested SDK setup uses Apple Clang 17,
-Python 3.12.11 and Git. Keep several GB free outside the checkout for
-toolchains and build caches. Initial installation needs network access.
+Use Bash, Xcode Command Line Tools and Git on macOS arm64. Keep several
+GB free outside the checkout for toolchains and build caches. Initial
+installation needs network access.
 
 For a host library, install the [host compiler](#prepare-a-clean-cache).
 For an ESP32-S3 archive, continue through the Espressif LLVM step, then
 [prepare the standalone tools](standalone.md#prepare-the-tools). That
-setup also installs QEMU and esptool for the [ROM boot test](standalone.md#build-and-boot).
+setup includes QEMU for the [ROM boot test](standalone.md#build-and-boot).
 Neither library check needs an ESP-IDF installation.
+
+## Select esp-tools
+
+Start in the SDK root with a trusted local checkout of
+[esp-tools](https://github.com/esp-blood/esp-tools) at `../esp-tools`.
+Use a clean checkout at the revision in [tools.rev](../tools.rev).
+After installing the host compiler, keep the same `ESP_BLOOD_CACHE`
+and run this block in each shell.
+
+```bash
+set -eo pipefail
+test -x ../esp-tools/bin/esp
+test "$(git -C ../esp-tools rev-parse HEAD)" = "$(cat tools.rev)"
+export ESP="$PWD/../esp-tools/bin/esp"
+export BLOOD="$ESP_BLOOD_CACHE/blood-host/blood"
+export PATH="$PWD/../esp-tools/bin:$PATH"
+"$BLOOD" --version
+esp --help
+```
+
+Expect host Blood 0.0.27. The launcher runs shared commands such as
+`esp build` from esp-tools and SDK packages such as `esp run tests/pac`
+from the path you supply. Both keep the caller's working directory.
+The pinned Blood 0.0.25 fork is only for Xtensa compilation.
 
 ## Test the SDK
 
-For host tests, install Blood 0.0.27 in the cache as described below. You
-only need the host compiler and a working `cc`. Run `./tests/check-sdk.sh host`
-from the SDK root. Look for `Host C -> Blood -> C callback passed`.
-The [C harness](../tests/abi/host.c) checks five signed inputs, including
-both 32-bit limits. It counts callbacks and checks the trap status and result.
-The fixture uses a C harness and declares no separate Blood unit tests.
+With the [host setup](#select-esp-tools), run `./tests/check-sdk.sh host`
+from the SDK root. The [callback fixture](../tests/abi) forwards five
+signed inputs, including both 32-bit limits. The [Blood caller](../tests/abi/host)
+links against a separate archive through the C ABI using the system
+`cc` driver. The host check verifies the callback argument, call count,
+trap status and result.
 
 For ESP32-S3, run the following in the SDK root after setting up the
 standalone toolchain. Keep the same `ESP_BLOOD_CACHE` in each shell.
@@ -74,8 +98,9 @@ tar -xzf host.tar.gz -C blood-host
 ./blood-host/blood --version
 ```
 
-For host-only tests, stop here and return to the SDK root. For ESP32-S3, continue
-in the cache directory and install Espressif LLVM.
+For host-only tests, return to the SDK root with `cd -`, then
+[select esp-tools](#select-esp-tools). For ESP32-S3, stay in the
+cache directory and install Espressif LLVM.
 
 ```bash
 test ! -e esp-clang || exit 1
@@ -85,13 +110,13 @@ tar -xf clang.tar.xz
 ./esp-clang/bin/clang --version
 ```
 
-Return to the SDK root. Continue with the
+Return to the SDK root with `cd -`. Continue with the
 [standalone toolchain](standalone.md#prepare-the-tools) for Xtensa.
 
 `bootstrap-compiler.sh` verifies the pinned community source and upstream
 0.0.25 seed archives before building a compiler and matching standard store.
 It checks the revision, compiler, and store index on reuse. Keep the upstream
 0.0.27 host compiler separate. The experimental compiler reports 0.0.25.
-See [compiler provenance](licensing.md) for the source URLs.
+See [compiler provenance](../THIRD_PARTY.md#build-tools-and-firmware) for the source URLs.
 
 If the SDK or compiler check fails, preserve the output and use a clean cache.

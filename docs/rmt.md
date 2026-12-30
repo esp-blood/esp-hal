@@ -64,8 +64,9 @@ It sets no wall-clock duration. Long pulses can exhaust the budget.
 
 The design follows [esp-hal RMT](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/rmt.rs)
 and the [ESP32-S3 low-level register sequence](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_hal_rmt/esp32s3/include/hal/rmt_ll.h).
-The [host fake](../tests/hal/rmt.c) checks ordered register access, pulse
-bounds, end markers, missing data, timeouts, errors and cleanup under both
-[ABI profiles](hal.md). On hardware, confirm TX RAM readback, the idle
-state encoding, stop completion, pad levels, tick widths and frame lengths
-with a logic analyzer. Test each LED protocol independently.
+The [host fake](../tests/hal/rmt.blood) checks ordered register access, pulse
+bounds, end markers, missing data, timeouts, errors and cleanup. See the
+[HAL checks](hal.md#build-and-check) for linkage. On hardware, confirm
+TX RAM readback, the idle state encoding, stop completion, pad levels,
+tick widths and frame lengths with a logic analyzer. Test each LED
+protocol independently.

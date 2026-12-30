@@ -55,16 +55,14 @@ means invalid arguments (`-1`), an invalid table header or task state
 
 ## Host checks
 
-Use the [host setup](build.md). Run from the SDK root.
+With [host Blood and esp-tools](build.md#select-esp-tools), run the
+service suites from the SDK root.
 
 ```bash
-out=$(mktemp -d)
-./tools/build-library.sh host esp_rtos esp-rtos "$out"
-cc -std=c11 -Wall -Wextra -Werror -I "$out" tests/esp-rtos/host.c "$out/libesp_rtos.a" -o "$out/check"
-"$out/check"
+esp run tests/packages host
 ```
 
-The [host test](../tests/esp-rtos/host.c) uses two simulated tables.
+The [Blood test](../tests/esp-rtos/host.blood) uses two simulated tables.
 It checks task transitions, fairness, early wake, simultaneous deadlines,
 tick rollover, invalid inputs, rejected writes and isolation. It makes no
 claim about the execution time of an application step or physical clock.

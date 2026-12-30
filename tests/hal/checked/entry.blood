@@ -1,0 +1,8 @@
+namespace esp32s3_hal
+
+// Disposable entry only. A normal GPIO call may have every check proven away.
+@export("esp32s3_checked_test")
+pub fn checked_test(value: i32) -> i32 {
+    assert value != 0
+    value + 1
+}

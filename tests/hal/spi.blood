@@ -1,0 +1,188 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,spi_reg}.h.
+// Keep SPI2 addresses and fields independent of the PAC used by the driver.
+priv const CMD: u32 = 0x60024000
+priv const CTRL: u32 = 0x60024008
+priv const CLOCK: u32 = 0x6002400c
+priv const USER: u32 = 0x60024010
+priv const USER1: u32 = 0x60024014
+priv const USER2: u32 = 0x60024018
+priv const LEN: u32 = 0x6002401c
+priv const MISC: u32 = 0x60024020
+priv const DMA: u32 = 0x60024030
+priv const ENABLE: u32 = 0x60024034
+priv const CLEAR: u32 = 0x60024038
+priv const RAW: u32 = 0x6002403c
+priv const DATA: u32 = 0x60024098
+priv const SLAVE: u32 = 0x600240e0
+priv const GATE: u32 = 0x600240e8
+priv const UPDATE: u32 = 1u32 << 23u32
+priv const USR: u32 = 1u32 << 24u32
+priv const DONE: u32 = 1u32 << 12u32
+priv const RX_ERR: u32 = 1u32 << 17u32
+priv const TX_ERR: u32 = 1u32 << 18u32
+priv const FIFO_RESET: u32 = 7u32 << 29u32
+
+test "SPI2 rejects invalid budgets, bytes, lengths and word indices before MMIO" {
+    provide { ScriptedMmio([]) } {
+        for polls in [std.i32.MIN, -1, 0, 65536, std.i32.MAX] {
+            assert spi_init(polls) == -1
+            assert spi_exchange(polls) == -1
+            assert spi_transfer(0, polls) == -1
+        }
+        assert spi_transfer(-1, 1) == -1
+        assert spi_transfer(256, 1) == -1
+        for size in [std.i32.MIN, -1, 0, 65, std.i32.MAX] {
+            assert spi_prepare(size) == -1
+        }
+        for index in [std.i32.MIN, -1, 16, std.i32.MAX] {
+            assert spi_stage(index, 0) == -1
+            assert spi_result(index) == 0
+        }
+    }
+}
+
+test "SPI2 refuses a busy controller before touching the FIFO" {
+    provide { ScriptedMmio([rd(CMD, USR)]) } { assert spi_init(1) == -3 }
+    provide { ScriptedMmio([rd(CMD, UPDATE)]) } { assert spi_transfer(0, 1) == -3 }
+    provide { ScriptedMmio([rd(CMD, USR)]) } { assert spi_prepare(4) == -3 }
+    provide { ScriptedMmio([rd(CMD, UPDATE)]) } { assert spi_stage(0, 0) == -3 }
+    provide { ScriptedMmio([rd(CMD, USR)]) } { assert spi_exchange(1) == -3 }
+    provide { ScriptedMmio([rd(CMD, UPDATE)]) } { assert spi_result(0) == 0 }
+}
+
+test "SPI2 initializes mode 0 at 1 MHz and waits for UPDATE to clear" {
+    let ops: Vec<BusOp> = [
+        rd(CMD, 0), wr(GATE, 3), wr(SLAVE, 0), wr(ENABLE, 0), wr(DMA, 0),
+        wr(CTRL, 15u32 << 18u32),
+        wr(CLOCK, (39u32 << 12u32) | (19u32 << 6u32) | 39u32),
+        wr(MISC, 0x3e), wr(USER1, (1u32 << 22u32) | (1u32 << 16u32)),
+        wr(USER2, 1u32 << 27u32),
+        wr(USER, (3u32 << 27u32) | (3u32 << 6u32) | 1u32),
+        wr(LEN, 0), wr(CMD, UPDATE), rd(CMD, UPDATE),
+    ]
+    provide { ScriptedMmio(ops.view_of()) } { assert spi_init(1) == -2 }
+    ops.push(rd(CMD, 0))
+    provide { ScriptedMmio(ops.view_of()) } { assert spi_init(2) == 0 }
+}
+
+priv fn check_byte(value: i32, polls: i32, response: [BusOp], expected: i32) {
+    let ops: Vec<BusOp> = [
+        rd(CMD, 0), wr(CLEAR, TX_ERR | RX_ERR | DONE), wr(LEN, 7),
+        wr(DATA, value.to_u32()), wr(CMD, UPDATE),
+    ]
+    for op in response { ops.push(op) }
+    provide { ScriptedMmio(ops.view_of()) } { assert spi_transfer(value, polls) == expected }
+}
+
+test "SPI2 stuck UPDATE never launches and a stalled transfer never reads data" {
+    check_byte(0x53, 1, [rd(CMD, UPDATE)], -2)
+    check_byte(0x19, 2, [
+        rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR),
+        rd(CMD, USR), rd(RAW, 0), rd(CMD, 0), rd(RAW, 0),
+    ], -2)
+}
+
+test "SPI2 faults override DONE even if the error arrives on the final idle poll" {
+    for fault in [RX_ERR, TX_ERR] {
+        check_byte(0x42, 1, [
+            rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR),
+            rd(CMD, 0), rd(RAW, DONE | fault),
+        ], -4)
+    }
+    check_byte(0x55, 2, [
+        rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR),
+        rd(CMD, USR), rd(RAW, DONE), rd(CMD, 0), rd(RAW, DONE | TX_ERR),
+    ], -4)
+}
+
+test "SPI2 rejects reset, fractional and oversized frames" {
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, 0), rd(LEN, 0)]) } {
+        assert spi_exchange(1) == -5
+    }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, 0), rd(LEN, 32)]) } {
+        assert spi_stage(0, 0) == -5
+    }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, 0), rd(LEN, 519)]) } {
+        assert spi_exchange(1) == -5
+    }
+}
+
+test "SPI2 refuses to retransmit a response or read an unfinished frame" {
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, DONE)]) } { assert spi_exchange(1) == -5 }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, DONE)]) } { assert spi_stage(0, 0) == -5 }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, TX_ERR)]) } { assert spi_exchange(1) == -4 }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, 0)]) } { assert spi_result(0) == 0 }
+}
+
+test "SPI2 FIFO exchange propagates update timeout and discards faulted data" {
+    provide { ScriptedMmio([
+        rd(CMD, 0), rd(RAW, 0), rd(LEN, 511), wr(CMD, UPDATE), rd(CMD, UPDATE),
+    ]) } { assert spi_exchange(1) == -2 }
+    provide { ScriptedMmio([
+        rd(CMD, 0), rd(RAW, 0), rd(LEN, 39), wr(CMD, UPDATE),
+        rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR), rd(CMD, 0), rd(RAW, DONE | RX_ERR),
+    ]) } { assert spi_exchange(1) == -4 }
+    provide { ScriptedMmio([rd(CMD, 0), rd(RAW, DONE | RX_ERR)]) } {
+        assert spi_result(0) == 0
+    }
+}
+
+priv fn word_mask(remaining: i32) -> u32 {
+    if remaining >= 4 { return 0xffffffffu32 }
+    (1u32 << (8 * remaining).to_u32()) - 1
+}
+
+priv fn fifo_exchange(size: i32) {
+    let words = (size + 3) / 4
+    let last = (8 * size - 1).to_u32()
+    let prepare: Vec<BusOp> = [
+        rd(CMD, 0), wr(CLEAR, TX_ERR | RX_ERR | DONE), wr(LEN, last),
+    ]
+    for i in 0..words { prepare.push(wr(DATA + (4 * i).to_u32(), 0)) }
+    provide { ScriptedMmio(prepare.view_of()) } { assert spi_prepare(size) == 0 }
+
+    for i in 0..words {
+        let value = 0xfedcba00u32 | i.to_u32()
+        let masked = value & word_mask(size - 4 * i)
+        provide { ScriptedMmio([
+            rd(CMD, 0), rd(RAW, 0), rd(LEN, last), wr(DATA + (4 * i).to_u32(), masked),
+        ]) } { assert spi_stage(i, value) == 0 }
+    }
+    if words < 16 {
+        provide { ScriptedMmio([rd(CMD, 0), rd(RAW, 0), rd(LEN, last)]) } {
+            assert spi_stage(words, 0) == -1
+        }
+    }
+
+    provide { ScriptedMmio([
+        rd(CMD, 0), rd(RAW, 0), rd(LEN, last), wr(CMD, UPDATE),
+        rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR), rd(CMD, 0), rd(RAW, DONE),
+    ]) } { assert spi_exchange(1) == 0 }
+
+    for i in 0..words {
+        let value = 0x87654320u32 + i.to_u32()
+        let masked = value & word_mask(size - 4 * i)
+        provide { ScriptedMmio([
+            rd(CMD, 0), rd(RAW, DONE), rd(LEN, last), rd(DATA + (4 * i).to_u32(), value),
+        ]) } { assert spi_result(i) == masked }
+    }
+    if words < 16 {
+        provide { ScriptedMmio([rd(CMD, 0), rd(RAW, DONE), rd(LEN, last)]) } {
+            assert spi_result(words) == 0
+        }
+    }
+}
+
+test "SPI2 exchanges 1 through 64 bytes then returns to eight clocks and a low byte result" {
+    for size in 1i32..=64i32 { fifo_exchange(size) }
+    check_byte(0xff, 2, [
+        rd(CMD, UPDATE), rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR),
+        rd(CMD, USR), rd(RAW, DONE), rd(CMD, 0), rd(RAW, DONE), rd(DATA, 0xa5a5a500),
+    ], 0)
+    check_byte(0, 65535, [
+        rd(CMD, 0), wr(DMA, FIFO_RESET), wr(CMD, USR),
+        rd(CMD, 0), rd(RAW, DONE), rd(DATA, 0x5aff),
+    ], 255)
+}

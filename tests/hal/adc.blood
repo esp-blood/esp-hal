@@ -1,0 +1,260 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{system,sens,rtc_io,
+// rtc_cntl,apb_saradc}_reg.h and reg_base.h. Keep this model independent of PAC.
+priv const PAD1: u32 = 0x60008488u32
+priv const START: u32 = 1u32 << 17u32
+priv const DONE: u32 = 1u32 << 16u32
+priv const IRQ: u32 = 1u32 << 11u32
+priv const SAR: u32 = 1u32 << 28u32
+priv const APB_DONE: u32 = 1u32 << 31u32
+priv const INITIAL_RESET: u32 = SAR | 2
+priv const INITIAL_RAW: u32 = IRQ | 4
+priv const INITIAL_SAMPLE: u32 = DONE | 42
+
+@derive(Copy)
+priv struct AdcModel {
+    clock: u32 = 1,
+    reset: u32 = INITIAL_RESET,
+    gate: u32 = 3,
+    apb: u32 = 1,
+    rtc: u32 = 2,
+    raw: u32 = INITIAL_RAW,
+    apb_raw: u32 = 7,
+    output: u32 = 0xffffffff,
+    pads: [u32; 10] = [0; 10],
+    reader: u32 = 0x100200ef,
+    amp: u32 = 5,
+    ctrl: u32 = 0,
+    mux: u32 = 0x80000010,
+    atten: u32 = 0xabababab,
+    wait12: u32 = 0,
+    wait3: u32 = 0xffffffff,
+    fsm: u32 = 0xffffffff,
+    power: u32 = 9,
+    status: u32 = 0,
+    hall: u32 = 6,
+    channel: u32 = 0,
+    sample: u32 = 0,
+    stale: u32 = INITIAL_SAMPLE,
+    reads: u32 = 0,
+    writes: u32 = 0,
+    triggers: u32 = 0,
+    polls: u32 = 0,
+    complete: u32 = 0,
+    clears: u32 = 0,
+    apb_only: bool = false,
+    atten_stuck: bool = false,
+    channel_stuck: bool = false,
+    clock_stuck: bool = false,
+    pad_stuck: bool = false,
+    clear_stuck: bool = false,
+    done_missing: bool = false,
+}
+
+priv fn pad_index(address: u32) -> u64 {
+    assert address >= PAD1 && address < PAD1 + 40 && (address & 3) == 0
+    ((address - PAD1) / 4).to_u64()
+}
+
+// RTC_RAW is sampled first on each poll. SENS may retain the previous sample
+// and DONE bit until a new conversion completes through either interrupt path.
+priv fn poll_adc(mut r: AdcModel) -> u32 {
+    if (r.ctrl & START) != 0 {
+        r.polls = r.polls + 1
+        if r.polls == r.complete {
+            if r.apb_only { r.apb_raw = r.apb_raw | APB_DONE } else { r.raw = r.raw | IRQ }
+            r.stale = if r.done_missing { r.sample } else { r.sample | DONE }
+        }
+    }
+    r.raw
+}
+
+priv layer AdcFake(state: std.cell.Cell<AdcModel>): Mmio {
+    fn load(address: u32) -> u32 {
+        let r = state.get()
+        r.reads = r.reads + 1
+        let value = match address {
+            0x600c0018 => r.clock,
+            0x600c0020 => r.reset,
+            0x6004005c => {
+                assert (r.clock & SAR) != 0 && (r.reset & SAR) == 0
+                r.apb
+            },
+            0x60040060 => r.apb_raw,
+            0x60008040 => r.rtc,
+            0x60008044 => poll_adc(mut r),
+            0x6000840c => r.output,
+            0x60008800 => r.reader,
+            0x60008808 => r.amp,
+            0x6000880c => r.ctrl | r.stale,
+            0x60008810 => r.mux,
+            0x60008814 => r.atten,
+            0x60008818 => r.wait12,
+            0x6000881c => r.wait3,
+            0x60008820 => r.fsm,
+            0x6000883c => r.power,
+            0x60008840 => r.status,
+            0x600088fc => r.hall,
+            0x60008904 => r.gate,
+            _ => r.pads[pad_index(address)],
+        }
+        state.set(r)
+        value
+    }
+
+    fn store(address: u32, value: u32) {
+        let r = state.get()
+        r.writes = r.writes + 1
+        match address {
+            0x600c0018 => { if !r.clock_stuck { r.clock = value } },
+            0x600c0020 => { r.reset = value },
+            0x60040068 => {
+                assert value == APB_DONE
+                r.apb_raw = r.apb_raw & ~value
+                r.clears = r.clears + 1
+            },
+            0x6000804c => {
+                assert value == IRQ
+                if !r.clear_stuck { r.raw = r.raw & ~value }
+            },
+            0x60008414 => {
+                assert value == (1u32 << (r.channel + 11))
+                if !r.pad_stuck { r.output = r.output & ~value }
+            },
+            0x60008800 => { r.reader = value },
+            0x60008808 => { r.amp = value },
+            0x6000880c => {
+                if (value & START) != 0 {
+                    assert (r.ctrl & START) == 0 && (r.raw & IRQ) == 0
+                    assert value == (0x80060000u32 | (1u32 << (r.channel + 19)))
+                    assert r.ctrl == (value & ~START)
+                    r.polls = 0
+                    r.triggers = r.triggers + 1
+                }
+                if !r.channel_stuck { r.ctrl = value }
+            },
+            0x60008810 => { r.mux = value },
+            0x60008814 => { if !r.atten_stuck { r.atten = value } },
+            0x60008818 => { r.wait12 = value },
+            0x6000881c => { r.wait3 = value },
+            0x60008820 => { r.fsm = value },
+            0x6000883c => { r.power = value },
+            0x600088fc => { r.hall = value },
+            0x60008904 => { r.gate = value },
+            _ => { r.pads[pad_index(address)] = value },
+        }
+        state.set(r)
+    }
+}
+
+test "ADC1 rejects invalid arguments and performs no writes while unclocked" {
+    check_adc_arguments(std.cell.Cell.new(AdcModel {}))
+}
+
+priv fn check_adc_arguments(state: std.cell.Cell<AdcModel>) {
+    provide { AdcFake(state) } {
+        assert adc_pad(-1) == -1 && adc_pad(10) == -1
+        assert adc_read(-1, 0, 1) == -1 && adc_read(10, 0, 1) == -1
+        assert adc_read(0, -1, 1) == -1 && adc_read(0, 4, 1) == -1
+        assert adc_read(0, 0, 0) == -1 && adc_read(0, 0, 65536) == -1
+        assert state.get().reads == 0 && state.get().writes == 0
+        assert adc_read(2, 3, 1) == -4 && adc_pad(2) == -4
+        assert state.get().writes == 0
+    }
+}
+
+priv fn check_adc_powerup(state: std.cell.Cell<AdcModel>) needs { Mmio } {
+    state.set(AdcModel { clock_stuck: true, ..state.get() })
+    assert adc_init() == -4
+    state.set(AdcModel { clock_stuck: false, status: 1u32 << 22u32, ..state.get() })
+    assert adc_init() == -3 && state.get().ctrl == 0
+    state.set(AdcModel { status: 0, rtc: state.get().rtc | IRQ, ..state.get() })
+    assert adc_init() == -3 && state.get().ctrl == 0
+    state.set(AdcModel { rtc: state.get().rtc & ~IRQ, ..state.get() })
+    assert adc_init() == 0
+    let r = state.get()
+    assert r.clock == (SAR | 1) && r.reset == 2 && r.gate == 0xc0000003
+    assert r.reader == 0x20020001 && r.amp == 0x03000005 && r.mux == 16
+    assert r.wait12 == 0x00010001 && r.wait3 == 0x1ffff && r.fsm == 0xfff000ff
+    assert r.power == 0xe0000009 && r.hall == 0xa0000006 && r.ctrl == 0x80040000
+    assert r.raw == 4 && r.clears == 1 && r.output == 0xffffffff
+}
+
+priv fn check_adc_channels(state: std.cell.Cell<AdcModel>) needs { Mmio } {
+    state.set(AdcModel { channel: 2, ..state.get() })
+    assert adc_read(2, 0, 1) == -4
+    state.set(AdcModel { pad_stuck: true, ..state.get() })
+    assert adc_pad(2) == -4 && state.get().pads[2] == 0
+
+    for channel in 0i32..10i32 {
+        let index = channel.to_u32()
+        let code = index % 4
+        let shift = index * 2
+        let next = (state.get().atten & ~(3u32 << shift)) | (code << shift)
+        let sample = channel * 455 // Includes both 0 and 4095.
+        let r = state.get()
+        r.channel = index
+        r.pad_stuck = false
+        r.pads[index.to_u64()] = 0x18062001
+        r.complete = 3
+        r.sample = sample.to_u32()
+        state.set(r)
+        assert adc_pad(channel) == 0 && state.get().pads[index.to_u64()] == 0x80001
+        assert adc_read(channel, code.to_i32(), 3) == sample
+        let after = state.get()
+        assert after.polls == 3 && after.atten == next && after.raw == 4 && (after.ctrl & START) == 0
+    }
+    assert state.get().output == ~(0x3ffu32 << 11u32) && state.get().triggers == 10
+}
+
+priv fn check_adc_guards(state: std.cell.Cell<AdcModel>) needs { Mmio } {
+    let before = state.get().writes
+    state.set(AdcModel { channel: 2, status: 1u32 << 29u32, ..state.get() })
+    assert adc_read(2, 1, 1) == -3 && state.get().writes == before
+    state.set(AdcModel { status: 0, apb: state.get().apb | APB_DONE, ..state.get() })
+    assert adc_read(2, 1, 1) == -3 && state.get().writes == before
+    state.set(AdcModel {
+        apb: state.get().apb & ~APB_DONE, raw: state.get().raw | IRQ, clear_stuck: true, ..state.get()
+    })
+    assert adc_read(2, 1, 1) == -4 && state.get().triggers == 10
+    state.set(AdcModel { clear_stuck: false, atten_stuck: true, ..state.get() })
+    assert adc_read(2, 1, 1) == -4 && state.get().triggers == 10
+    state.set(AdcModel { atten_stuck: false, channel_stuck: true, ..state.get() })
+    assert adc_read(2, 1, 1) == -4 && state.get().triggers == 10
+}
+
+priv fn check_adc_recovery(state: std.cell.Cell<AdcModel>) needs { Mmio } {
+    // Neither stale SENS.DONE alone nor a new IRQ without DONE gives a sample.
+    state.set(AdcModel { channel_stuck: false, complete: 0, ..state.get() })
+    assert adc_read(2, 1, 65535) == -2
+    assert state.get().polls == 65535 && (state.get().ctrl & START) == 0
+    state.set(AdcModel { complete: 1, done_missing: true, ..state.get() })
+    assert adc_read(2, 1, 2) == -2 && state.get().polls == 2 && state.get().raw == 4
+    state.set(AdcModel { done_missing: false, apb_only: true, sample: 17, ..state.get() })
+    assert adc_read(2, 1, 1) == 17 && state.get().polls == 1 && state.get().apb_raw == 7
+    let r = state.get()
+    r.pads[2] = r.pads[2] | (1u32 << 13u32)
+    state.set(r)
+    assert adc_read(2, 1, 1) == -4
+    r = state.get()
+    r.pads[2] = r.pads[2] & ~(1u32 << 13u32)
+    r.mux = r.mux | (1u32 << 31u32)
+    state.set(r)
+    assert adc_read(2, 1, 1) == -4 && state.get().triggers == 13
+}
+
+// Keep one register bank through the sequence so stale flags, channel changes
+// and late events survive until the driver explicitly clears them.
+priv fn exercise_adc(state: std.cell.Cell<AdcModel>) {
+    provide { AdcFake(state) } {
+        check_adc_powerup(state)
+        check_adc_channels(state)
+        check_adc_guards(state)
+        check_adc_recovery(state)
+    }
+}
+
+test "ADC1 initializes, isolates ten pads and recovers after stuck and missing events" {
+    exercise_adc(std.cell.Cell.new(AdcModel {}))
+}

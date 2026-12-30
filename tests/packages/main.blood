@@ -1,0 +1,55 @@
+namespace packages
+
+priv const USAGE: str = "usage: esp run tests/packages host|esp32s3"
+priv const SERVICES: [str; 3] = ["esp-alloc", "esp-rtos", "esp-println"]
+
+priv struct Failure { message: str }
+
+priv fn execute(argv: Vec<str>, cwd: str) -> str
+    needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let command = std.sys.argv_command(argv)
+    command.cwd = cwd.clone()
+    command.stdout = .Capture
+    command.stderr = .Inherit
+    let output = std.sys.Process.run_status(command)?
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Failure { message: "${std.text.join(argv, " ")} failed (${output.status})\n${output.stdout}" }
+    }
+    output.stdout
+}
+
+priv fn run(argv: Vec<str>) needs { std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    std.sys.Stdio.write_out(execute(argv, "")?)?
+}
+
+priv fn suite(args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    if args.len() == 1 && args[0] == "--help" {
+        return std.sys.Stdio.write_out("$USAGE\n")?
+    }
+    if args.len() != 1 || (args[0] != "host" && args[0] != "esp32s3") {
+        fail Failure { message: USAGE }
+    }
+    let .Some(esp) = std.sys.Env.var("ESP") else { fail Failure { message: USAGE } }
+    let temp = std.r#test.TempDir.with_prefix("packages")?
+    defer std.r#test.TempDir.close(move temp)?
+    let sdk = std.sys.Fs.resolve(".")?
+    if args[0] == "host" {
+        host(esp, sdk, temp.path())?
+    } else {
+        target(esp, sdk, temp.path())?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        suite(std.os.args())?
+        0
+    } catch {
+        Failure { message } => { std.sys.Stdio.eprintln("packages: $message"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("packages: $path: $kind"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("packages: expected UTF-8 header"); 1 },
+    }
+}

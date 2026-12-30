@@ -1,0 +1,219 @@
+namespace esp_alloc
+
+// The data interval from esp-rt/esp32s3/ram.ld, backed by host memory.
+priv const BOTTOM: u32 = 0x3fca8000
+priv const TOP: u32 = 0x3fcc4000
+priv const BASE: u32 = BOTTOM + 0x1000u32
+priv const SIZE: u32 = 4096
+priv const END: u32 = BASE + SIZE
+
+priv struct Arena {
+    base: u32
+    size: u32
+    data: Vec<std.cell.Cell<u32>>
+    writes: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+}
+
+priv fn arena(base: u32, size: u32) -> Arena {
+    let data = Vec.new<std.cell.Cell<u32>>()
+    for _ in 0u32..size / 4u32 { data.push(std.cell.Cell.new(0xa5a5a5a5u32)) }
+    Arena { base, size, data: move data }
+}
+
+priv fn Arena.word(a: Arena, address: u32) -> view std.cell.Cell<u32> {
+    assert address >= a.base && address < a.base + a.size && (address & 3u32) == 0
+    a.data[(address - a.base) / 4u32]
+}
+
+priv layer Memory(a: view Arena): Mmio {
+    fn load(address: u32) -> u32 { a.word(address).get() }
+    fn store(address: u32, value: u32) {
+        a.writes.set(a.writes.get() + 1u32)
+        a.word(address).set(value)
+    }
+}
+
+priv fn invalid(a: Arena) {
+    provide { Memory(a) } {
+        for bad in [0u32, BOTTOM - 16u32, BOTTOM + 4u32, TOP - 32u32, TOP, std.u32.MAX] {
+            assert init(bad, SIZE) < 0
+            assert take(bad, 1, 16) == 0
+            assert release(bad, BASE) < 0
+        }
+        for bad in [0u32, 32u32, SIZE - 1u32, 0x80000000u32, std.u32.MAX] {
+            assert init(BASE, bad) < 0
+        }
+        assert init(TOP - 48u32, 64) < 0
+    }
+}
+
+priv fn boundaries(a: Arena) {
+    provide { Memory(a) } {
+        assert init(a.base, a.size) == 0
+        if a.size == 48 {
+            let p = take(a.base, 16, 16)
+            assert p == TOP - 16u32
+            assert take(a.base, 1, 1) == 0
+            assert release(a.base, p) == 0
+        } else {
+            let p = take(a.base, 65537, 4096)
+            assert p != 0 && (p & 4095u32) == 0 && p + 65537u32 <= TOP
+            assert release(a.base, p) == 0
+        }
+    }
+}
+
+test "reject invalid ranges without touching RAM and accept both data boundaries" {
+    invalid(arena(0, 0))
+    boundaries(arena(TOP - 48u32, 48))
+    boundaries(arena(BOTTOM, TOP - BOTTOM))
+}
+
+priv fn invalid_requests(a: Arena) {
+    provide { Memory(a) } {
+        assert init(BASE, SIZE) == 0
+        let before = a.writes.get()
+        assert take(BASE, 0, 1) == 0
+        assert take(BASE, std.u32.MAX, 1) == 0
+        assert take(BASE, SIZE, 16) == 0
+        for alignment in [0u32, 3u32, 8192u32, 0x80000000u32] {
+            assert take(BASE, 32, alignment) == 0
+        }
+        assert release(BASE, 0) < 0
+        assert a.writes.get() == before
+    }
+}
+
+test "invalid allocations and releases leave the arena intact" {
+    invalid_requests(arena(BASE, SIZE))
+}
+
+priv fn single_bit_errors(a: Arena) {
+    provide { Memory(a) } {
+        assert init(BASE, SIZE) == 0
+        let p = take(BASE, 321, 16)
+        assert p > BASE && p < BASE + SIZE / 2u32
+        let before = a.writes.get()
+        let address = BASE
+        while address < p {
+            let original = a.word(address).get()
+            for bit in 0u32..32u32 {
+                a.word(address).set(original ^ (1u32 << bit))
+                assert take(BASE, 32, 16) == 0
+                assert release(BASE, p) < 0
+                assert a.writes.get() == before
+                a.word(address).set(original)
+            }
+            address += 4u32
+        }
+        assert release(BASE, p) == 0
+    }
+}
+
+priv fn invalid_pair(a: Arena, offset: u32, bits: u32) {
+    provide { Memory(a) } {
+        assert init(BASE, SIZE) == 0
+        let before = a.writes.get()
+        a.word(BASE + offset).set(bits)
+        a.word(BASE + offset + 4u32).set(~bits)
+        assert take(BASE, 1, 16) == 0
+        assert a.writes.get() == before
+    }
+}
+
+test "reject every single metadata bit error and impossible states with intact inverses" {
+    single_bit_errors(arena(BASE, SIZE))
+    invalid_pair(arena(BASE, SIZE), 16, 3) // Reserved state
+    invalid_pair(arena(BASE, SIZE), 16, 2) // Orphan continuation
+    invalid_pair(arena(BASE, SIZE), 136, 1u32 << 30u32) // Occupied padding
+}
+
+priv fn random_word(mut seed: u32) -> u32 {
+    seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    seed >> 8u32
+}
+
+// Byte occupancy is independent of the allocator's packed 2-bit slots.
+priv fn first_fit(used: [bool], first: u32, n: u32, alignment: u32) -> u32 {
+    let candidate = first
+    while candidate + n <= END {
+        if candidate % alignment == 0 {
+            let j = 0u32
+            while j < n && !used[candidate - BASE + j] { j += 1u32 }
+            if j == n { return candidate }
+        }
+        candidate += 16u32
+    }
+    0u32
+}
+
+// Read and write sentinels directly in simulated RAM, bypassing MMIO counters.
+priv fn fill(a: Arena, start: u32, size: u32, byte: u32) {
+    for address in start..start + size {
+        let cell = a.word(address & ~3u32)
+        let shift = (address & 3u32) * 8u32
+        cell.set((cell.get() & ~(255u32 << shift)) | (byte << shift))
+    }
+}
+
+priv fn check_payload(a: Arena, start: u32, size: u32, byte: u32) {
+    for address in start..start + size {
+        let bits = a.word(address & ~3u32).get()
+        assert ((bits >> ((address & 3u32) * 8u32)) & 255u32) == byte
+    }
+}
+
+priv fn stress(a: Arena) {
+    provide { Memory(a) } {
+        assert init(BASE, SIZE) == 0
+        let first = take(BASE, 1, 1)
+        assert first > BASE && first < END && first % 16u32 == 0
+        assert release(BASE, first) == 0
+        let payload = END - first
+        assert take(BASE, payload, 16) == first
+        let before = a.writes.get()
+        assert take(BASE, 1, 16) == 0
+        for bad in [first + 1u32, first + 16u32, first - 16u32, END, std.u32.MAX] {
+            assert release(BASE, bad) < 0
+        }
+        assert a.writes.get() == before
+        assert release(BASE, first) == 0
+        assert release(BASE, first) < 0
+
+        let starts = [0u32; 64]
+        let sizes = [0u32; 64]
+        let used = [false; 4096]
+        let seed = 5137u32
+        for _ in 0..10000 {
+            let k = random_word(mut seed) % 64u32
+            if starts[k] != 0 {
+                check_payload(a, starts[k], sizes[k], k + 1u32)
+                assert release(BASE, starts[k]) == 0
+                for j in 0u32..sizes[k] { used[starts[k] - BASE + j] = false }
+                starts[k] = 0u32
+            } else {
+                let n = random_word(mut seed) % 513u32 + 1u32
+                let alignment = 1u32 << (random_word(mut seed) % 13u32)
+                let expected = first_fit(used, first, n, alignment)
+                let p = take(BASE, n, alignment)
+                assert p == expected
+                if p == 0 { continue }
+                starts[k] = p
+                sizes[k] = n
+                for j in 0u32..n { used[p - BASE + j] = true }
+                fill(a, p, n, k + 1u32)
+            }
+        }
+        for k in 0u32..64u32 {
+            if starts[k] != 0 {
+                check_payload(a, starts[k], sizes[k], k + 1u32)
+                assert release(BASE, starts[k]) == 0
+            }
+        }
+        assert take(BASE, payload, 16) == first
+    }
+}
+
+test "10000 first-fit operations preserve payloads and recover the full arena" {
+    stress(arena(BASE, SIZE))
+}

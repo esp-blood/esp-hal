@@ -1,0 +1,87 @@
+namespace runtime
+
+priv fn address(nm: str, symbol: str) -> u64 fails { Failure } {
+    for line in std.text.lines(nm) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() == 3 && fields[2] == symbol {
+            let value: Option<u64> = try std.num.parse_u64_radix(fields[0], 16)
+            if value is .Some(n) && n <= 0xffffffff { return n }
+        }
+    }
+    fail Failure { message: "missing or invalid symbol $symbol" }
+}
+
+priv struct Disassembly {
+    vectors: [bool; 16] = [false; 16]
+    called: bool = false
+}
+
+// ESP-IDF v6.0.2 xtensa/esp32s3/include/xtensa/config/core-isa.h and
+// esp-rt/esp32s3/start.S. Each vector has a 64-byte slot. Slot 14 is unused.
+priv fn inspect(asm: str, base: u64) -> Disassembly {
+    let result = Disassembly {}
+    for line in std.text.lines(asm) {
+        let f = std.text.split_whitespace(line)
+        if f.len() < 3 || !std.text.ends_with(f[0], ":") { continue }
+        let raw = std.text.strip_suffix(f[0], ":") ?? ""
+        let address: Option<u64> = try std.num.parse_u64_radix(raw, 16)
+        let .Some(pc) = address else { continue }
+        if f.len() >= 5 && (f[2] == "call4" || f[2] == "call8") && f[4] == "<blood_main>" {
+            result.called = true
+        }
+        if pc < base || pc - base >= 1024 || (pc - base) % 64 != 0 { continue }
+        let slot = (pc - base) / 64
+        let expected = if slot >= 6 { "movi" } else if slot % 2 == 0 { "s32e" } else { "l32e" }
+        result.vectors[slot] = f[2] == expected
+    }
+    result
+}
+
+priv fn check_layout(nm: str, asm: str) fails { Failure } {
+    let base = address(nm, "__vectors")?
+    if base % 1024 != 0 || address(nm, "_start")? < base + 1024 {
+        fail Failure { message: "invalid vector alignment or size" }
+    }
+    let text = inspect(asm, base)
+    for slot in 0..16 {
+        if slot != 14 && !text.vectors[slot] {
+            let pc = std.text.fmt_hex_u64(base + slot * 64, 8)
+            fail Failure { message: "missing vector at 0x$pc" }
+        }
+    }
+    if !text.called {
+        fail Failure { message: "missing windowed call to blood_main" }
+    }
+    let scratch = address(nm, "scratch")?
+    let end = address(nm, "__bss_end")?
+    if address(nm, "__bss_start")? > scratch || scratch + 7 > end ||
+       end > address(nm, "__stack_bottom")? || end % 4 != 0 || address(nm, "__stack_top")? % 16 != 0 {
+        fail Failure { message: "invalid BSS or stack layout" }
+    }
+}
+
+priv fn reject(tmp: str, section: str, reason: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    run(CC, ["-DBAD_$section", "-c", "tests/runtime/reject.S", "-o", "$tmp/bad.o"])?
+    let link = command(CC, ["-nostdlib", "-static", "-Wl,--gc-sections,-u,scratch,-u,bad",
+        "-T", "$RT/ram.ld", "$tmp/start.o", "$tmp/fixture.o", "$tmp/bad.o", "-o", "$tmp/bad.elf"])
+    let out = std.sys.Process.run_status(link)?
+    if out.status == (std.sys.Exit.Code { code: 0 }) || !std.text.contains(out.stderr, reason) {
+        fail Failure { message: "expected linker rejection for $reason (${out.status})\n${out.stderr}" }
+    }
+}
+
+priv fn layout(tmp: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let elf = "$tmp/layout.elf"
+    run(CC, ["-c", "tests/runtime/fixture.S", "-o", "$tmp/fixture.o"])?
+    run(CC, ["-nostdlib", "-static", "-Wl,--gc-sections,-u,scratch", "-T", "$RT/ram.ld",
+        "$tmp/start.o", "$tmp/fixture.o", "-o", elf.clone()])?
+    check_layout(capture("xtensa-esp-elf-nm", ["-n", elf.clone()])?,
+                 capture("xtensa-esp32s3-elf-objdump", ["-d", elf])?)?
+    reject(tmp, "TLS", "TLS")?
+    reject(tmp, "STACK", "stack")?
+    reject(tmp, "ALIEN", "unexpected loadable section")?
+    reject(tmp, "CTORS", "constructors")?
+    std.sys.Stdio.write_out("ESP32-S3 vectors, windowed call, BSS and linker rejection checks passed\n")?
+}

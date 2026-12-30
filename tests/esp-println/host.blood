@@ -1,0 +1,149 @@
+namespace esp_println
+
+@derive(Copy)
+priv struct Output {
+    budget: i32
+    fail_at: u64
+    used: u64 = 0
+    calls: u64 = 0
+    drains: u64 = 0
+    bytes: [u8; 64] = [0u8; 64]
+}
+
+priv service Capture {
+    fn begin(budget: i32, fail_at: u64)
+    fn expect(bytes: [u8], drains: u64)
+}
+
+priv layer Uart: Console, Capture {
+    let output: std.cell.Cell<Output> = std.cell.Cell.new(Output { budget: 0, fail_at: 0 })
+
+    fn begin(budget: i32, fail_at: u64) {
+        output.set(Output { budget, fail_at })
+    }
+
+    fn write(byte: i32, polls: i32) -> i32 {
+        let s = output.get()
+        assert polls == s.budget && byte >= 0 && byte <= 255
+        assert s.drains == 0 && s.used < s.bytes.len()
+        s.calls += 1
+        if s.calls == s.fail_at {
+            output.set(s)
+            return -2
+        }
+        s.bytes[s.used] = byte.to_u8()
+        s.used += 1
+        output.set(s)
+        0
+    }
+
+    fn flush(polls: i32) -> i32 {
+        let s = output.get()
+        assert polls == s.budget
+        s.calls += 1
+        s.drains += 1
+        output.set(s)
+        if s.calls == s.fail_at { -2 } else { 0 }
+    }
+
+    fn expect(bytes: [u8], drains: u64) {
+        let s = output.get()
+        assert s.used == bytes.len()
+        assert s.bytes[..s.used] == bytes
+        assert s.drains == drains
+        assert s.calls == (if s.fail_at > 0 { s.fail_at } else { s.used + drains })
+    }
+}
+
+// Use the host standard library as an independent formatting oracle.
+priv fn number(value: i32) needs { Console, Capture } {
+    Capture.begin(65535, 0)
+    assert decimal(value, 65535) == 0
+    Capture.expect("$value", 0)
+
+    let bits = value.cast_unsigned()
+    let digits = Vec.new<u8>()
+    digits.push_hex(bits.to_u64(), 8, .Lower)
+    assert digits.len() == 8
+    Capture.begin(1, 0)
+    assert hex(bits, 1) == 0
+    Capture.expect(digits, 0)
+}
+
+test "decimal and hex at signed boundaries, powers of ten and every i16" {
+    provide { Uart } {
+        number(std.i32.MIN)
+        number(std.i32.MAX)
+        number(0)
+        let n: i32 = 1
+        while n <= 1000000000 {
+            for offset in [-1i32, 0i32, 1i32] {
+                number(n + offset)
+                number(-n - offset)
+            }
+            if n == 1000000000 { break }
+            n *= 10
+        }
+        for i in -32768i32..32768i32 { number(i) }
+    }
+}
+
+test "little-endian binary words and a complete line with one final drain" {
+    provide { Uart } {
+        let bytes = [0u8, 128u8, 254u8, 255u8]
+        for count in 1i32..5i32 {
+            Capture.begin(7, 0)
+            assert word(0xfffe8000u32, count, 7) == 0
+            Capture.expect(bytes[..count.to_u64()], 0)
+        }
+        Capture.begin(21, 0)
+        assert word(0x3d636261u32, 4, 21) == 0
+        assert decimal(std.i32.MIN, 21) == 0
+        assert word(32, 1, 21) == 0
+        assert hex(0xa0b1c2d3u32, 21) == 0
+        assert end(21) == 0
+        Capture.expect("abc=-2147483648 a0b1c2d3\r\n", 1)
+    }
+}
+
+test "invalid budgets and lengths never touch the UART" {
+    provide { Uart } {
+        for bad in [std.i32.MIN, -1, 0, 65536, std.i32.MAX] {
+            Capture.begin(bad, 0)
+            assert word(0, 4, bad) == -1
+            assert decimal(-1, bad) == -1
+            assert hex(1, bad) == -1
+            assert end(bad) == -1
+            assert word(0, bad, 1) == -1
+            Capture.expect("", 0)
+        }
+        assert word(0, 5, 1) == -1
+        Capture.expect("", 0)
+    }
+}
+
+test "stop on the first failing byte or drain" {
+    provide { Uart } {
+        let bytes = [0u8, 128u8, 254u8, 255u8]
+        for i in 1..12 {
+            Capture.begin(15, i)
+            assert decimal(std.i32.MIN, 15) == -2
+            Capture.expect(b"-2147483648"[..i - 1], 0)
+            if i <= 8 {
+                Capture.begin(15, i)
+                assert hex(0x1234abcdu32, 15) == -2
+                Capture.expect(b"1234abcd"[..i - 1], 0)
+            }
+            if i <= 4 {
+                Capture.begin(15, i)
+                assert word(0xfffe8000u32, 4, 15) == -2
+                Capture.expect(bytes[..i - 1], 0)
+            }
+            if i <= 3 {
+                Capture.begin(15, i)
+                assert end(15) == -2
+                Capture.expect(b"\r\n"[..i - 1], if i == 3 { 1 } else { 0 })
+            }
+        }
+    }
+}

@@ -50,17 +50,14 @@ users before destructive recovery with `esp_alloc_init`.
 
 ## Host test
 
-Run from the SDK root with the host Blood compiler and a C11 compiler.
+With [host Blood and esp-tools](build.md#select-esp-tools), run the
+service suites from the SDK root.
 
 ```sh
-out="$(mktemp -d)"
-./tools/build-library.sh host esp_alloc esp-alloc "$out"
-cc -std=c11 -Wall -Wextra -Werror -I "$out" tests/esp-alloc/host.c \
-  "$out/libesp_alloc.a" -o "$out/host"
-"$out/host"
+esp run tests/packages host
 ```
 
-The test supplies checked DRAM reads and writes, flips every metadata bit in
-a 4096-byte arena and compares 10,000 deterministic operations with a
-byte-level allocation model. This exercises the ABI and allocator logic.
+The [Blood test](../tests/esp-alloc/host.blood) simulates DRAM reads and
+writes, flips every metadata bit in a 4096-byte arena and compares 10,000
+deterministic operations with an independent first-fit allocation model.
 The host test cannot establish physical DRAM behavior.

@@ -1,0 +1,4 @@
+Package {
+    name: "pac_lock"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

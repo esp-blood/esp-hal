@@ -1,0 +1,123 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,uart_reg}.h.
+// A FIFO read consumes one RX byte, so check every access, including boot TX.
+priv const FIFO: u32 = 0x60000000u32
+priv const RAW: u32 = 0x60000004u32
+priv const ENABLE: u32 = 0x6000000cu32
+priv const CLEAR: u32 = 0x60000010u32
+priv const DIVIDER: u32 = 0x60000014u32
+priv const STATUS: u32 = 0x6000001cu32
+priv const CONF0: u32 = 0x60000020u32
+priv const CONF1: u32 = 0x60000024u32
+priv const FLOW: u32 = 0x60000034u32
+priv const IDLE: u32 = 0x60000048u32
+priv const RS485: u32 = 0x6000004cu32
+priv const FSM: u32 = 0x6000006cu32
+priv const CLOCK: u32 = 0x60000078u32
+priv const ID: u32 = 0x60000080u32
+priv const PARITY: u32 = 1u32 << 2u32
+priv const FRAME: u32 = 1u32 << 3u32
+priv const OVERFLOW: u32 = 1u32 << 4u32
+priv const BREAK: u32 = 1u32 << 7u32
+priv const GLITCH: u32 = 1u32 << 11u32
+priv const FAULTS: u32 = PARITY | FRAME | OVERFLOW | BREAK | GLITCH
+priv const RX_RESET: u32 = 1u32 << 17u32
+priv const EIGHT_N_ONE: u32 = (1u32 << 28u32) | (1u32 << 26u32) | (1u32 << 4u32) | (3u32 << 2u32)
+priv const HIGH_SPEED: u32 = 1u32 << 30u32
+priv const TX_BUSY: u32 = 1u32 << 4u32
+priv const TX_FULL: u32 = 128u32 << 16u32
+priv const UPDATE: u32 = 1u32 << 31u32
+priv const IDENT: u32 = 0x2456u32
+
+test "UART0 rejects invalid polling limits and bytes without touching hardware" {
+    provide { ScriptedMmio([]) } {
+        for invalid in [-2147483648i32, -1, 0, 65536, 2147483647] {
+            assert uart_write(0, invalid) == -1
+            assert uart_flush(invalid) == -1
+            assert uart_read(invalid) == -1
+            assert uart_init(invalid) == -1
+        }
+        assert uart_write(-1, 1) == -1
+        assert uart_write(256, 1) == -1
+    }
+}
+
+test "UART0 boot writes poll only TX count and never read the FIFO" {
+    provide { ScriptedMmio([rd(STATUS, TX_FULL), rd(STATUS, TX_FULL)]) } {
+        assert uart_write(255, 2) == -2
+    }
+    provide { ScriptedMmio([
+        rd(STATUS, 256u32 << 16u32), rd(STATUS, (127u32 << 16u32) | 0xe000ffffu32), wr(FIFO, 255),
+    ]) } { assert uart_write(255, 2) == 0 }
+    provide { ScriptedMmio([rd(STATUS, 0), wr(FIFO, 0)]) } {
+        assert uart_write(0, 65535) == 0
+    }
+}
+
+test "UART0 drain waits for the transmitter and ignores RX activity" {
+    provide { ScriptedMmio([rd(STATUS, 1u32 << 16u32), rd(STATUS, 0), rd(FSM, TX_BUSY)]) } {
+        assert uart_flush(2) == -2
+    }
+    provide { ScriptedMmio([rd(STATUS, 0), rd(FSM, 0x80), rd(STATUS, 0x20000001), rd(FSM, 7)]) } {
+        assert uart_flush(2) == 0
+    }
+}
+
+test "UART0 receives every byte exactly once after waiting for data" {
+    provide { ScriptedMmio([rd(STATUS, TX_FULL), rd(RAW, 1)]) } { assert uart_read(1) == -2 }
+    for byte in 0i32..256i32 {
+        provide { ScriptedMmio([
+            rd(STATUS, 0xf000), rd(RAW, 0), rd(STATUS, 1), rd(RAW, 1),
+            rd(FIFO, 0xaaf0e000u32 | byte.to_u32()), rd(RAW, 0),
+        ]) } { assert uart_read(2) == byte }
+    }
+}
+
+test "UART0 rejects latched faults before reads and late faults after reads" {
+    for fault in [PARITY, FRAME, OVERFLOW, BREAK, GLITCH] {
+        provide { ScriptedMmio([rd(STATUS, 1), rd(RAW, fault)]) } { assert uart_read(1) == -4 }
+    }
+    provide { ScriptedMmio([rd(STATUS, 0), rd(RAW, OVERFLOW)]) } { assert uart_read(1) == -4 }
+    provide { ScriptedMmio([rd(STATUS, 1), rd(RAW, 0), rd(FIFO, 42), rd(RAW, FRAME)]) } {
+        assert uart_read(1) == -4
+    }
+}
+
+test "UART0 leaves a busy transmitter, receiver or clock update untouched" {
+    provide { ScriptedMmio([rd(STATUS, TX_FULL)]) } { assert uart_init(1) == -3 }
+    for state in [1u32, TX_BUSY] {
+        provide { ScriptedMmio([rd(STATUS, 0), rd(FSM, state)]) } { assert uart_init(1) == -3 }
+    }
+    provide { ScriptedMmio([rd(STATUS, 0), rd(FSM, 0), rd(ID, UPDATE)]) } {
+        assert uart_init(1) == -3
+    }
+}
+
+priv fn check_uart_init(polls: i32, sync: [BusOp], result: i32) {
+    // ESP-IDF v6.0.2 esp_hal_uart/esp32s3/include/hal/uart_ll.h, _uart_ll_set_baudrate.
+    let divisor = 40000000u32 * 16u32 / 115200u32
+    let clocks = (1u32 << 22u32) | (3u32 << 20u32)
+    let ops = Vec.new<BusOp>()
+    for op in [
+        rd(STATUS, 5), rd(FSM, 0), rd(ID, IDENT | HIGH_SPEED),
+        wr(ENABLE, 0), wr(ID, IDENT), wr(CLOCK, (2u32 << 24u32) | clocks),
+        wr(DIVIDER, (divisor >> 4u32) | ((divisor & 15u32) << 20u32)),
+        wr(FLOW, 0), wr(RS485, 0), wr(IDLE, 0), wr(CLOCK, (3u32 << 24u32) | clocks),
+        rd(CONF1, 0xdeadbeef), wr(CONF1, 0xdeadbeefu32 & ~((1u32 << 20u32) | (1u32 << 22u32))),
+        wr(CONF0, EIGHT_N_ONE | RX_RESET), wr(ID, UPDATE | IDENT),
+    ] { ops.push(op) }
+    for op in sync { ops.push(op) }
+    provide { ScriptedMmio(ops.view_of()) } { assert uart_init(polls) == result }
+}
+
+test "UART0 synchronizes both RX reset edges before clearing faults" {
+    check_uart_init(1, [rd(ID, UPDATE)], -2)
+    check_uart_init(1, [
+        rd(ID, IDENT), wr(CONF0, EIGHT_N_ONE), wr(ID, UPDATE | IDENT), rd(ID, UPDATE),
+    ], -2)
+    check_uart_init(2, [
+        rd(ID, UPDATE), rd(ID, IDENT), wr(CONF0, EIGHT_N_ONE), wr(ID, UPDATE | IDENT),
+        rd(ID, UPDATE), rd(ID, IDENT), wr(CLEAR, FAULTS),
+    ], 0)
+}

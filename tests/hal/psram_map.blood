@@ -1,0 +1,329 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/{include/soc/{soc,ext_mem_defs},
+// register/soc/{extmem_reg,reg_base,spi_mem_reg,syscon_reg,system_reg}}.h.
+// This fixture is independent of the driver's register definitions.
+priv const BASE: u32 = 0x3c000000u32
+priv const SIZE: i32 = 8388608
+priv const MMU: u32 = 0x600c5000u32
+priv const INVALID: u32 = 0x4000u32
+priv const SYSTEM: u32 = 0x600c0048u32
+priv const CONNECT: u32 = 0x600c1004u32
+priv const USAGE: u32 = 0x600c1014u32
+priv const ICACHE: u32 = 0x600c4060u32
+priv const CACHE: u32 = 0x600c4000u32
+priv const BUS: u32 = 0x600c4004u32
+priv const SYNC: u32 = 0x600c4028u32
+priv const ADDRESS: u32 = 0x600c402cu32
+priv const COUNT: u32 = 0x600c4030u32
+priv const PRELOAD: u32 = 0x600c4040u32
+priv const AUTOLOAD: u32 = 0x600c404cu32
+priv const FAULT: u32 = 0x600c40e4u32
+priv const WRAP: u32 = 0x600c4128u32
+priv const OWNER: u32 = 0x600c4148u32
+priv const ACE0: u32 = 0x60026058u32
+priv const SPI: u32 = 0x60003000u32
+priv const REQ: u32 = SPI + 0x3cu32
+priv const CTRL: u32 = SPI + 0x40u32
+priv const CMD: u32 = SPI + 0x44u32
+priv const RD: u32 = SPI + 0x48u32
+priv const WR: u32 = SPI + 0x4cu32
+priv const DIV: u32 = SPI + 0x50u32
+priv const TIMING: u32 = SPI + 0xdcu32
+priv const DDR: u32 = SPI + 0xe4u32
+
+priv fn map_cells(n: u32, initial: u32) -> Vec<std.cell.Cell<u32>> {
+    let cells = Vec.new<std.cell.Cell<u32>>()
+    for _ in 0u32..n { cells.push(std.cell.Cell.new(initial)) }
+    cells
+}
+
+priv struct CacheModel {
+    table: Vec<std.cell.Cell<u32>> = map_cells(512u32, INVALID)
+    spi: Vec<std.cell.Cell<u32>> = map_cells(64u32, 0u32)
+    dirty: Vec<std.cell.Cell<u32>> = map_cells(270u32, 0u32)
+    physical: Vec<std.cell.Cell<u32>> = map_cells(270u32, 0u32)
+    control: std.cell.Cell<u32> = std.cell.Cell.new(5u32)
+    connect: std.cell.Cell<u32> = std.cell.Cell.new(0x2fu32)
+    usage: std.cell.Cell<u32> = std.cell.Cell.new(0x7f7u32)
+    cache: std.cell.Cell<u32> = std.cell.Cell.new(1u32)
+    bus: std.cell.Cell<u32> = std.cell.Cell.new(2u32)
+    owner: std.cell.Cell<u32> = std.cell.Cell.new(0xffffffu32)
+    sync_state: std.cell.Cell<u32> = std.cell.Cell.new(8u32)
+    address: std.cell.Cell<u32> = std.cell.Cell.new(123u32)
+    count: std.cell.Cell<u32> = std.cell.Cell.new(123u32)
+    flushed: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    invalidated: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    accesses: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    writes: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    stored: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    loaded: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    icache: u32 = 0
+    attribute: u32 = 0xff
+    busy: u32 = 0
+    fault: u32 = 0
+    fail_page: u32 = 512
+    stall: u32 = 0
+    lost: bool = false
+    corrupt: bool = false
+    alias: bool = false
+}
+
+priv fn CacheModel.reg(s: CacheModel, addr: u32) -> view std.cell.Cell<u32> {
+    s.spi[(addr - SPI) / 4u32]
+}
+
+priv fn cache_model() -> CacheModel {
+    let s = CacheModel {}
+    s.reg(REQ).set(0x102u32)
+    s.reg(DIV).set(0x30103u32)
+    s.reg(TIMING).set(0x0400b18fu32)
+    s.reg(DDR).set(0x302cu32)
+    s
+}
+
+// Keep one pair of boundary words per 64 KiB page and 14 extra words
+// for the aligned powers of two in page zero. Check the live translation
+// and the controller configuration on every mapped access.
+priv fn CacheModel.slot(s: CacheModel, addr: u32) -> u32 {
+    let page = (addr - BASE) >> 16u32
+    let offset = addr & 65535u32
+    assert s.cache.get() == 1 && s.bus.get() == 2 && s.reg(REQ).get() == 0x103u32
+    assert s.reg(CTRL).get() == 0x1f7c479u32 && s.reg(CMD).get() == 0x7c0000u32
+    assert s.reg(RD).get() == 0xf0000000u32 && s.reg(WR).get() == 0xf0008080u32
+    assert s.reg(DDR).get() == 0x3023u32
+    assert page < 128 && s.table[page].get() == 0x8000u32 + page
+    if offset == 0 { return 2u32 * page }
+    if offset == 65532 { return 2u32 * page + 1u32 }
+    assert page == 0 && offset >= 4 && (offset & (offset - 1u32)) == 0
+    let bit = 2u32
+    while (1u32 << bit) != offset { bit = bit + 1u32 }
+    256u32 + bit - 2u32
+}
+
+// Cache_WriteBack_All copies to the die. Only an invalidate after that
+// writeback should expose a dropped write, corrupted line or alias.
+priv fn CacheModel.sync(s: CacheModel, command: u32) {
+    assert s.address.get() == 0 && s.count.get() == 0
+    assert command == 1 || command == 2
+    if command == s.stall {
+        s.sync_state.set(command)
+        return
+    }
+    if command == 2 {
+        if !s.lost {
+            for i in 0..270 { s.physical[i].set(s.dirty[i].get()) }
+        }
+        if s.alias { s.physical[0].set(s.physical[128].get()) }
+        s.flushed.set(true)
+    } else if s.flushed.get() {
+        s.invalidated.set(true)
+    }
+    s.sync_state.set(8u32)
+}
+
+priv layer CachePort(s: view CacheModel): Mmio {
+    fn load(address: u32) -> u32 {
+        s.accesses.set(s.accesses.get() + 1u32)
+        assert (address & 3u32) == 0
+        if address >= MMU && address < MMU + 2048u32 {
+            return s.table[(address - MMU) / 4u32].get()
+        }
+        if address >= SPI && address < SPI + 256u32 { return s.reg(address).get() }
+        if address >= BASE && address < BASE + SIZE.to_u32() {
+            let slot = s.slot(address)
+            s.loaded.set(s.loaded.get() + 1u32)
+            if !s.invalidated.get() { return s.dirty[slot].get() }
+            let flip = if s.corrupt && slot == 255 { 1u32 } else { 0u32 }
+            return s.physical[slot].get() ^ flip
+        }
+        if address == ACE0 { return s.attribute }
+        if address == SYSTEM { return s.control.get() }
+        if address == ICACHE { return s.icache }
+        if address == USAGE { return s.usage.get() }
+        if address == CONNECT { return s.connect.get() }
+        if address == CACHE { return s.cache.get() }
+        if address == BUS { return s.bus.get() }
+        if address == OWNER { return s.owner.get() }
+        if address == SYNC { return s.sync_state.get() }
+        if address == PRELOAD { return 2u32 }
+        if address == AUTOLOAD { return 8u32 | s.busy }
+        if address == WRAP { return 0u32 }
+        assert address == FAULT
+        s.fault
+    }
+    fn store(address: u32, value: u32) {
+        s.accesses.set(s.accesses.get() + 1u32)
+        s.writes.set(s.writes.get() + 1u32)
+        assert (address & 3u32) == 0
+        if address >= MMU && address < MMU + 2048u32 {
+            let i = (address - MMU) / 4u32
+            assert s.bus.get() == 3
+            if value == INVALID {
+                assert s.cache.get() == 0 && s.icache == 0 && s.owner.get() == 0xffffffu32
+                s.table[i].set(INVALID)
+            } else {
+                assert i < 128 && (s.cache.get() & 1u32) == 0 && value == 0x8000u32 + i
+                if i != s.fail_page { s.table[i].set(value) }
+            }
+        } else if address >= BASE && address < BASE + SIZE.to_u32() {
+            s.dirty[s.slot(address)].set(value)
+            s.stored.set(s.stored.get() + 1u32)
+            s.invalidated.set(false)
+        } else if address >= SPI && address < SPI + 256u32 {
+            assert address == CTRL || address == CMD || address == RD || address == WR ||
+                address == DDR || address == REQ
+            s.reg(address).set(value)
+        } else if address == SYSTEM {
+            assert value == 13 || value == 5
+            s.control.set(value)
+        } else if address == OWNER {
+            assert s.owner.get() == 0 && s.cache.get() == 0 && s.icache == 0
+            s.owner.set(value)
+        } else if address == CONNECT {
+            assert value == 0x2fu32
+            s.connect.set(value)
+        } else if address == USAGE {
+            assert value == 0x7f7u32
+            s.usage.set(value)
+        } else if address == CACHE { s.cache.set(value) }
+        else if address == BUS { s.bus.set(value) }
+        else if address == ADDRESS { s.address.set(value) }
+        else if address == COUNT { s.count.set(value) }
+        else {
+            assert address == SYNC
+            s.sync(value)
+        }
+    }
+}
+
+test "PSRAM map flushes and invalidates every marker, preserves flash and refuses remapping" {
+    let s = cache_model()
+    s.table[511].set(3u32)
+    provide { CachePort(s) } {
+        assert psram_map(SIZE, 65535) == BASE.to_i32()
+        assert s.stored.get() == 270 && s.loaded.get() == 270
+        assert s.flushed.get() && s.invalidated.get()
+        for page in 0u32..128u32 {
+            assert s.table[page].get() == 0x8000u32 + page
+            let start = page << 16u32
+            assert s.physical[2u32 * page].get() == (0xa55a3cc3u32 ^ start)
+            assert s.physical[2u32 * page + 1u32].get() == (0xa55a3cc3u32 ^ (start + 65532u32))
+        }
+        for bit in 2u32..16u32 {
+            assert s.physical[256u32 + bit - 2u32].get() == (0xa55a3cc3u32 ^ (1u32 << bit))
+        }
+        assert s.table[511].get() == 3
+        let before = s.writes.get()
+        assert psram_map(SIZE, 65535) == -3 && s.writes.get() == before
+    }
+}
+
+test "PSRAM map rejects invalid capacity and poll limits before MMIO" {
+    let s = cache_model()
+    provide { CachePort(s) } {
+        assert psram_map(0, 100) == -1
+        assert psram_map(SIZE, 0) == -1
+        assert psram_map(SIZE, 65536) == -1
+    }
+    assert s.accesses.get() == 0
+}
+
+priv fn map_rejected(s: CacheModel, error: i32) {
+    provide { CachePort(s) } { assert psram_map(SIZE, 100) == error }
+    assert s.writes.get() == 0
+}
+
+test "PSRAM map checks probe timing, divider and ECC before writes" {
+    let divider = cache_model()
+    divider.reg(DIV).set(0u32)
+    map_rejected(divider, -4)
+    let timing = cache_model()
+    timing.reg(TIMING).set(timing.reg(TIMING).get() | 0x10000u32)
+    map_rejected(timing, -4)
+    let ecc = cache_model()
+    ecc.attribute = ecc.attribute | 0x100u32
+    map_rejected(ecc, -4)
+}
+
+test "PSRAM map rejects incompatible cache ownership before writes" {
+    let usage = cache_model()
+    usage.usage.set(0x7ffu32)
+    map_rejected(usage, -5)
+    let control = cache_model()
+    control.control.set(1u32)
+    map_rejected(control, -5)
+    let owner = cache_model()
+    owner.owner.set(0u32)
+    map_rejected(owner, -5)
+    let icache = cache_model()
+    icache.owner.set(0u32)
+    icache.cache.set(0u32)
+    icache.bus.set(3u32)
+    icache.icache = 1u32
+    map_rejected(icache, -5)
+}
+
+test "PSRAM map initializes an unowned cache and clears stale MMU entries" {
+    let s = cache_model()
+    s.owner.set(0u32)
+    s.cache.set(0u32)
+    s.bus.set(3u32)
+    s.usage.set(0x7ffu32)
+    s.connect.set(0xffu32)
+    for i in 0..512 { s.table[i].set(0xa5a5a5a5u32) }
+    provide { CachePort(s) } { assert psram_map(SIZE, 100) == BASE.to_i32() }
+    assert s.connect.get() == 0x2fu32 && s.usage.get() == 0x7f7u32 && s.control.get() == 5
+    assert s.owner.get() == 0xffffffu32
+    for i in 128..512 { assert s.table[i].get() == INVALID }
+}
+
+test "PSRAM map rejects active cache users, occupied pages and out of range aliases" {
+    let busy = cache_model()
+    busy.busy = 4u32
+    map_rejected(busy, -3)
+    let occupied = cache_model()
+    occupied.table[127].set(0u32)
+    map_rejected(occupied, -3)
+    let alias = cache_model()
+    alias.table[412].set(0x8003u32)
+    map_rejected(alias, -3)
+}
+
+test "PSRAM map keeps the bus closed after MMU readback or initial sync faults" {
+    let page = cache_model()
+    page.fail_page = 93u32
+    provide { CachePort(page) } { assert psram_map(SIZE, 100) == -6 }
+    assert page.stored.get() == 0 && page.bus.get() == 3
+    let fault = cache_model()
+    fault.fault = 0x20u32
+    provide { CachePort(fault) } { assert psram_map(SIZE, 5) == -2 }
+    assert fault.stored.get() == 0 && fault.bus.get() == 3
+}
+
+test "PSRAM map closes the bus and skips marker reads on sync timeout" {
+    for command in [2u32, 1u32] {
+        let s = cache_model()
+        s.stall = command
+        provide { CachePort(s) } { assert psram_map(SIZE, 5) == -2 }
+        assert s.loaded.get() == 0 && s.bus.get() == 3
+        assert s.stored.get() == (if command == 2 { 270u32 } else { 0u32 })
+    }
+}
+
+priv fn reject_markers(s: CacheModel) {
+    provide { CachePort(s) } { assert psram_map(SIZE, 100) == -7 }
+    assert s.bus.get() == 3 && s.flushed.get() && s.invalidated.get()
+}
+
+test "PSRAM map detects lost writeback, a corrupt last word and a page alias" {
+    let lost = cache_model()
+    lost.lost = true
+    reject_markers(lost)
+    let corrupt = cache_model()
+    corrupt.corrupt = true
+    reject_markers(corrupt)
+    let alias = cache_model()
+    alias.alias = true
+    reject_markers(alias)
+}

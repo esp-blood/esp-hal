@@ -1,0 +1,7 @@
+Package {
+    name: "sdk_probe"
+    caps: []
+    ffi: Ffi {
+        symbols: ["probe_main", "roundtrip_echo", "sdk_echo", "blood_last_trap_code", "puts"]
+    }
+}

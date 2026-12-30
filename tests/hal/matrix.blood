@@ -1,0 +1,54 @@
+namespace esp32s3_hal
+
+test "matrix rejects excluded and duplicate pads before any register access" {
+    provide { ScriptedMmio([]) } {
+        for bad in [std.i32.MIN, -1, 0, 3, 19, 22, 26, 37, 46, 49, std.i32.MAX] {
+            assert i2c_route_claimed(bad, 4) == -1
+            assert i2c_route_claimed(4, bad) == -1
+            assert i2c_route(bad, 4) == -1
+            assert i2c_route(4, bad) == -1
+            assert spi_route(bad, 2, 4, 5) == -1
+            assert spi_route(1, bad, 4, 5) == -1
+            assert spi_route(1, 2, bad, 5) == -1
+            assert spi_route(1, 2, 4, bad) == -1
+        }
+        assert i2c_route(4, 4) == -1
+        assert i2c_route(38, 39) == -1
+        assert i2c_route_claimed(39, 39) == -1
+        assert spi_route(1, 1, 4, 5) == -1
+        assert spi_route(1, 2, 1, 5) == -1
+        assert spi_route(1, 2, 4, 1) == -1
+        assert spi_route(1, 2, 2, 5) == -1
+        assert spi_route(1, 2, 4, 2) == -1
+        assert spi_route(1, 2, 4, 4) == -1
+    }
+}
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,gpio_reg}.h
+// and include/soc/gpio_sig_map.h. Seed all selector and inversion bits.
+priv const MATRIX_SEED: u32 = 0xa5a5ffff
+
+test "I2C1 routes SCL 91 and SDA 92 both ways on default and claimed pads" {
+    provide { ScriptedMmio([
+        rd(0x600042c0, MATRIX_SEED), wr(0x600042c0, 0xa5a5ff84),
+        rd(0x600042c4, MATRIX_SEED), wr(0x600042c4, 0xa5a5ffa6),
+        rd(0x60004564, MATRIX_SEED), wr(0x60004564, 0xa5a5f05b),
+        rd(0x600045ec, MATRIX_SEED), wr(0x600045ec, 0xa5a5f05c),
+    ]) } { assert i2c_route(4, 38) == 0 }
+
+    provide { ScriptedMmio([
+        rd(0x600042c0, MATRIX_SEED), wr(0x600042c0, 0xa5a5ffa6),
+        rd(0x600042c4, MATRIX_SEED), wr(0x600042c4, 0xa5a5ffa7),
+        rd(0x600045ec, MATRIX_SEED), wr(0x600045ec, 0xa5a5f05b),
+        rd(0x600045f0, MATRIX_SEED), wr(0x600045f0, 0xa5a5f05c),
+    ]) } { assert i2c_route_claimed(38, 39) == 0 }
+}
+
+test "SPI2 routes FSPIQ 102 before FSPICLK 101, FSPID 103 and FSPICS0 110" {
+    provide { ScriptedMmio([
+        rd(0x600042ec, MATRIX_SEED), wr(0x600042ec, 0xa5a5ff95),
+        rd(0x600045ec, MATRIX_SEED), wr(0x600045ec, 0xa5a5f065),
+        rd(0x60004558, MATRIX_SEED), wr(0x60004558, 0xa5a5f067),
+        rd(0x6000455c, MATRIX_SEED), wr(0x6000455c, 0xa5a5f06e),
+    ]) } { assert spi_route(38, 1, 21, 2) == 0 }
+}

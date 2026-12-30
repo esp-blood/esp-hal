@@ -1,0 +1,175 @@
+namespace esp_rtos
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/include/soc/soc.h,
+// SOC_DRAM_LOW/HIGH. Only the two 80-byte tables are mapped.
+priv const LOW: u32 = 0x3fc88000
+priv const LIMIT: u32 = 0x3fd00000
+priv const HIGH: u32 = LIMIT - 80u32
+
+priv fn table_index(address: u32) -> u32 {
+    assert (address & 3u32) == 0
+    if address >= LOW && address < LOW + 80u32 { return (address - LOW) / 4u32 }
+    assert address >= HIGH && address < LIMIT
+    20u32 + (address - HIGH) / 4u32
+}
+
+priv service Probe {
+    fn check(actual: i32, expected: i32)
+    fn untouched()
+    fn corrupt(index: u32)
+}
+
+priv layer Tables: Mmio, Probe {
+    let words: std.cell.Cell<[u32; 40]> = std.cell.Cell.new([0xa5a5a5a5u32; 40])
+    let read: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    let written: std.cell.Cell<bool> = std.cell.Cell.new(false)
+
+    fn load(address: u32) -> u32 {
+        read.set(true)
+        words.get()[table_index(address)]
+    }
+
+    fn store(address: u32, value: u32) {
+        written.set(true)
+        let data = words.get()
+        data[table_index(address)] = value
+        words.set(data)
+    }
+
+    fn check(actual: i32, expected: i32) {
+        assert actual == expected
+        if actual < 0 { assert !written.get() }
+        written.set(false)
+    }
+
+    fn untouched() {
+        assert !read.get() && !written.get()
+    }
+
+    fn corrupt(index: u32) {
+        let data = words.get()
+        data[index] = std.u32.MAX
+        words.set(data)
+    }
+}
+
+test "invalid inputs avoid memory and corrupt tables reject updates" {
+    provide { Tables } {
+        for bad in [0u32, LOW - 4u32, LOW + 1u32, LOW + 2u32, HIGH + 4u32, LIMIT, 0xfffffffcu32] {
+            Probe.check(init(bad), -1)
+            Probe.check(dispatch(bad, 0), -1)
+            Probe.check(spawn(bad, 1), -1)
+        }
+        Probe.check(spawn(LOW, -1), -1)
+        Probe.check(spawn(LOW, 0), -1)
+        Probe.check(cancel(LOW, 9), -1)
+        Probe.check(wake(LOW, std.i32.MAX), -1)
+        Probe.check(finish(LOW, std.i32.MIN), -1)
+        Probe.check(sleep(LOW, 1, 0, 0), -1)
+        Probe.check(sleep(LOW, 1, 0, 0x80000000u32), -1)
+        Probe.untouched()
+        Probe.check(spawn(LOW, 1), -2)
+        Probe.check(dispatch(LOW, 42), -2)
+        Probe.check(init(LOW), 0)
+        Probe.corrupt(1) // Cursor
+        Probe.check(dispatch(LOW, 0), -2)
+        Probe.check(init(LOW), 0)
+        Probe.corrupt(18) // Slot eight
+        Probe.check(spawn(LOW, 1), -2)
+    }
+}
+
+test "task lifecycle, illegal transitions and cancellation" {
+    provide { Tables } {
+        Probe.check(init(LOW), 0)
+        Probe.check(dispatch(LOW, 0), 0)
+        Probe.check(cancel(LOW, 1), -3)
+        Probe.check(spawn(LOW, 1), 0)
+        Probe.check(spawn(LOW, 2), 0)
+        Probe.check(spawn(LOW, 2), -3)
+        Probe.check(finish(LOW, 2), -3)
+        Probe.check(dispatch(LOW, 0), 1)
+        Probe.check(dispatch(LOW, 0), -3)
+        Probe.check(cancel(LOW, 1), -3)
+        Probe.check(relinquish(LOW, 2), -3)
+        Probe.check(sleep(LOW, 2, 0, 2), -3)
+        Probe.check(sleep(LOW, 1, 0, 2), 0)
+        Probe.check(dispatch(LOW, 1), 2)
+        Probe.check(relinquish(LOW, 2), 0)
+        Probe.check(dispatch(LOW, 2), 1)
+        Probe.check(finish(LOW, 1), 0)
+        Probe.check(dispatch(LOW, 2), 2)
+        Probe.check(sleep(LOW, 2, 2, 10), 0)
+        Probe.check(dispatch(LOW, 5), 0)
+        Probe.check(wake(LOW, 2), 0)
+        Probe.check(wake(LOW, 2), -3)
+        Probe.check(dispatch(LOW, 5), 2)
+        Probe.check(sleep(LOW, 2, 6, 11), 0)
+        Probe.check(cancel(LOW, 2), 0)
+        Probe.check(dispatch(LOW, 17), 0)
+        Probe.check(spawn(LOW, 2), 0)
+        Probe.check(cancel(LOW, 2), 0)
+    }
+}
+
+test "sleep crosses wrap and rejects backward and ambiguous samples" {
+    provide { Tables } {
+        let last = std.u32.MAX
+        Probe.check(init(LOW), 0)
+        Probe.check(spawn(LOW, 7), 0)
+        Probe.check(dispatch(LOW, last - 1u32), 7)
+        Probe.check(sleep(LOW, 7, last - 2u32, 1), -4)
+        Probe.check(sleep(LOW, 7, last - 1u32, 3), 0)
+        Probe.check(dispatch(LOW, last), 0)
+        Probe.check(dispatch(LOW, 0), 0)
+        Probe.check(dispatch(LOW, last), -4)
+        Probe.check(dispatch(LOW, 1), 7)
+        Probe.check(sleep(LOW, 7, 1, 0x7fffffffu32), 0)
+        Probe.check(dispatch(LOW, 0x80000001u32), -4)
+        Probe.check(dispatch(LOW, 0x7fffffffu32), 0)
+        Probe.check(dispatch(LOW, 0x80000000u32), 7)
+        Probe.check(finish(LOW, 7), 0)
+    }
+}
+
+test "sleep itself must wake an expired task before another near half-range jump" {
+    provide { Tables } {
+        Probe.check(init(LOW), 0)
+        Probe.check(spawn(LOW, 2), 0)
+        Probe.check(spawn(LOW, 5), 0)
+        Probe.check(dispatch(LOW, 0), 2)
+        Probe.check(sleep(LOW, 2, 0, 1), 0)
+        Probe.check(dispatch(LOW, 0), 5)
+        Probe.check(sleep(LOW, 5, 0x7fffffffu32, 0x7fffffffu32), 0)
+        Probe.check(dispatch(LOW, std.u32.MAX - 1u32), 2)
+        Probe.check(finish(LOW, 2), 0)
+        Probe.check(dispatch(LOW, 0), 5)
+        Probe.check(finish(LOW, 5), 0)
+    }
+}
+
+test "8192 round-robin steps preserve an independent table and wake all sleepers" {
+    provide { Tables } {
+        Probe.check(init(LOW), 0)
+        Probe.check(init(HIGH), 0)
+        Probe.check(spawn(HIGH, 3), 0)
+        Probe.check(dispatch(HIGH, 20), 3)
+        for i in 0i32..8i32 { Probe.check(spawn(LOW, 8 - i), 0) }
+        for i in 0i32..8192i32 {
+            let id = 1 + i % 8
+            Probe.check(dispatch(LOW, i.to_u32()), id)
+            Probe.check(relinquish(LOW, id), 0)
+        }
+        Probe.check(finish(HIGH, 3), 0)
+        Probe.check(dispatch(HIGH, 21), 0)
+        for id in 1i32..9i32 {
+            Probe.check(dispatch(LOW, 8192), id)
+            Probe.check(sleep(LOW, id, 8192, 10), 0)
+        }
+        Probe.check(dispatch(LOW, 8201), 0)
+        for id in 1i32..9i32 {
+            Probe.check(dispatch(LOW, 8202), id)
+            Probe.check(finish(LOW, id), 0)
+        }
+    }
+}

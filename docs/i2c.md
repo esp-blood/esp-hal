@@ -142,9 +142,9 @@ assume the FSM reset bit alone can recover it.
 
 ## Verification
 
-The [I2C0 setup model](../tests/hal/i2c0.c) checks the clock gate,
+The [I2C0 setup model](../tests/hal/i2c0.blood) checks the clock gate,
 reset and pin routing, including rejected inputs. The
-[transfer model](../tests/hal/i2c.c) checks both timing profiles and
+[transfer model](../tests/hal/i2c.blood) checks both timing profiles and
 single-byte transfers on each controller, plus every supported burst
 length on I2C1. It covers repeated START, final NACK,
 byte order, rejected arguments, incomplete writes, empty reads,

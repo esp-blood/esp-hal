@@ -1,0 +1,51 @@
+namespace esp32s3_hal
+
+// Independent of the PAC. ESP-IDF v6.0.2 components/soc/esp32s3/
+// register/soc/{reg_base,system_reg}.h.
+priv const GATE_CLOCK_REG: u32 = 0x600c0018
+priv const GATE_RESET_REG: u32 = 0x600c0020
+priv const I2C1_GATE: u32 = 1u32 << 18u32
+priv const SPI2_GATE: u32 = 1u32 << 6u32
+
+priv fn check_enable(bit: u32, expected: i32) needs { Mmio } {
+    if bit == I2C1_GATE {
+        assert gates_i2c_enable() == expected
+    } else {
+        assert bit == SPI2_GATE
+        assert gates_spi_enable() == expected
+    }
+}
+
+test "I2C1 and SPI2 preserve unrelated bits across clock and reset changes" {
+    for bit in [I2C1_GATE, SPI2_GATE] {
+        for initial in [(0u32, 0u32), (bit, 0u32), (std.u32.MAX, std.u32.MAX),
+                        (0xaaaaaaaau32, 0x55555555u32)] {
+            let (clock, reset) = initial
+            provide { ScriptedMmio([
+                rd(GATE_CLOCK_REG, clock), wr(GATE_CLOCK_REG, clock | bit), rd(GATE_CLOCK_REG, clock | bit),
+                rd(GATE_RESET_REG, reset), wr(GATE_RESET_REG, reset | bit), rd(GATE_RESET_REG, reset | bit),
+                wr(GATE_RESET_REG, reset & ~bit), rd(GATE_RESET_REG, reset & ~bit),
+            ]) } { check_enable(bit, 0) }
+        }
+    }
+}
+
+test "I2C1 and SPI2 leave reset alone when the clock stays off" {
+    for bit in [I2C1_GATE, SPI2_GATE] {
+        provide { ScriptedMmio([
+            rd(GATE_CLOCK_REG, ~bit), wr(GATE_CLOCK_REG, std.u32.MAX), rd(GATE_CLOCK_REG, ~bit),
+        ]) } { check_enable(bit, -3) }
+    }
+}
+
+test "I2C1 and SPI2 attempt release and report reset stuck low or high" {
+    for bit in [I2C1_GATE, SPI2_GATE] {
+        for stuck in [~bit, std.u32.MAX] {
+            provide { ScriptedMmio([
+                rd(GATE_CLOCK_REG, ~bit), wr(GATE_CLOCK_REG, std.u32.MAX), rd(GATE_CLOCK_REG, std.u32.MAX),
+                rd(GATE_RESET_REG, ~bit), wr(GATE_RESET_REG, std.u32.MAX), rd(GATE_RESET_REG, stuck),
+                wr(GATE_RESET_REG, ~bit), rd(GATE_RESET_REG, stuck),
+            ]) } { check_enable(bit, -3) }
+        }
+    }
+}

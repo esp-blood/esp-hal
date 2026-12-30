@@ -55,8 +55,8 @@ the memory pads, timing, and mode in place.
 
 ## Evidence
 
-The [host model](../tests/hal/psram.c) checks command phases, chip selection,
-register restoration, rejected inputs, and timeout handling in both ABI profiles.
+The [host model](../tests/hal/psram.blood) checks command phases, chip selection,
+register restoration, rejected inputs and timeout handling with mock MMIO.
 Run the [HAL checks](hal.md) for host and Xtensa coverage.
 
 A RAM diagnostic ran on one ESP32-S3 v0.2 with a 40 MHz crystal on
@@ -92,4 +92,4 @@ hardware evidence.
 - [esp-hal S3 octal implementation](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/psram/xtensa/esp32s3.rs) defines the low-speed divider, pad selection, and CS1 timing.
 - [Espressif S3 octal implementation](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_psram/esp32s3/esp_psram_impl_octal.c) uses 8 dummy edges for mode reads and 18 for fixed-latency data reads. This driver follows that distinction.
 - [AP Memory APS6408L-3OBMx revision 3.8](https://www.apmemory.com/wp-content/uploads/APS6408L-3OBM.pdf#page=16) gives the mode fields in tables 5 through 17. The matching fields do not establish an exact ordering code.
-- [S3 register definitions](https://github.com/espressif/esp-idf/tree/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/soc/esp32s3/register/soc) and [esptool 5.7.0](https://github.com/espressif/esptool/blob/v5.7.0/esptool/targets/esp32s3.py) define the register offsets and package checks.
+- [S3 register definitions](https://github.com/espressif/esp-idf/tree/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/soc/esp32s3/register/soc) define the register offsets. The ESP32-S3 target in the [historical tooling](../THIRD_PARTY.md#historical-inputs) provided the reference for package checks.

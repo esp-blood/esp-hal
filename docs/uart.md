@@ -51,6 +51,6 @@ before accepting more data. An initialization timeout can leave the RX FIFO
 in reset. Stop I/O until the update finishes and initialization succeeds.
 If synchronization stays busy, the platform owner must restore UART0.
 
-The [host test](../tests/hal/uart.c) checks register accesses, all 256 byte
+The [host test](../tests/hal/uart.blood) checks register accesses, all 256 byte
 values on RX, late errors, synchronization and bounded waits. The tests do
 not verify ROM state, baud timing, physical routing or loopback on a board.

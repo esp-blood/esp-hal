@@ -1,0 +1,108 @@
+namespace backtrace
+
+priv struct Image {
+    path: str
+    stack_bottom: u64
+    stack_top: u64
+    vectors: u64
+    vectors_end: u64
+    code_end: u64
+    faulted: u64
+    state: u64
+    fault_pc: u64
+    start: u64
+    returned: u64
+}
+
+priv fn run(program: str, args: [str], timeout_ns: u64) -> str
+    needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let result = std.sys.Process.run_status(cmd)?
+    require(result.status == .Code(0), "$program failed (${result.status}) ${result.stderr.trim()}")?
+    result.stdout
+}
+
+priv fn tool(name: str, args: [str]) -> str needs { std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    run("xtensa-esp32s3-elf-$name", args, 5_000_000_000)?
+}
+
+priv fn code_limit(path: str, vectors: u64) -> u64 needs { std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    // esp-rt/esp32s3/ram.ld puts vectors and executable code in the same section.
+    // objdump -h columns are index, name, size and VMA, followed by load details.
+    let sections = tool("objdump", ["-h", path.clone()])?
+    for line in sections.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 7 || parse_hex(fields[3], false) != .Some(vectors) { continue }
+        let .Some(size) = parse_hex(fields[2], false) else { continue }
+        if size > 0 && size <= 0xffffffff { return vectors + ((size + 3) & 0xfffffffc) }
+    }
+    fail Invalid { reason: "missing code section at __vectors" }
+}
+
+priv fn read_image(path: str) -> Image needs { std.sys.Env, std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    let .Some(esp) = std.sys.Env.var("ESP") else { fail Invalid { reason: USAGE } }
+    // Use the same ELF validator as the ROM image check, with the QEMU layout.
+    let _ = run(esp, ["verify", "--elf", path.clone(), "--qemu"], 0)?
+    let table = tool("nm", ["-g", "--defined-only", path.clone()])?
+    let symbols = Map.new<str, u64>()
+    for line in table.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.is_empty() { continue }
+        require(fields.len() == 3 && fields[0].len() <= 8, "invalid nm output")?
+        let .Some(word) = parse_hex(fields[0], false) else { fail Invalid { reason: "invalid symbol value" } }
+        symbols.insert(fields[2].clone(), word)
+    }
+    let vectors = lookup(symbols, "__vectors")?
+    Image {
+        path: path.clone()
+        stack_bottom: lookup(symbols, "__stack_bottom")?
+        stack_top: lookup(symbols, "__stack_top")?
+        vectors
+        vectors_end: lookup(symbols, "__vectors_end")?
+        code_end: code_limit(path, vectors)?
+        faulted: lookup(symbols, "__faulted")?
+        state: lookup(symbols, "__rt_state")?
+        fault_pc: lookup(symbols, "__rt_pc")?
+        start: lookup(symbols, "_start")?
+        returned: lookup(symbols, "__returned")?
+    }
+}
+
+priv fn call_width(path: str, pc: u64) -> u64 needs { std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    let disassembly = tool("objdump", ["-d", "--start-address=$pc", "--stop-address=${pc + 3}", path.clone()])?
+    let address = hex(pc)
+    for line in disassembly.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 3 || fields[0] != "$address:" { continue }
+        match fields[2] {
+            "call4" | "callx4" => return 4,
+            "call8" | "callx8" => return 8,
+            "call12" | "callx12" => return 12,
+            _ => break,
+        }
+    }
+    fail Invalid { reason: "no windowed call at 0x$address" }
+}
+
+priv fn symbolize(image: Image, frames: [Frame]) -> str needs { std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    let args: Vec<str> = ["-f", "-e", image.path.clone()]
+    for frame in frames { args.push("0x${hex(frame.pc)}") }
+    let lines = tool("addr2line", args)?.lines()
+    require(lines.len() == frames.len() * 2, "incomplete symbolization")?
+    let out = ""
+    for i in 0..frames.len() {
+        let pc = hex(frames[i].pc)
+        let sp = hex(frames[i].sp)
+        let source = if frames[i].live { "live" } else { "spill" }
+        let location = std.path.file_name(lines[i * 2 + 1]) ?? ""
+        out.push("#$i $pc $sp $source ${lines[i * 2]} at $location\n")
+    }
+    out
+}

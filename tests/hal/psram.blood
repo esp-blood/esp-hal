@@ -1,0 +1,305 @@
+namespace esp32s3_hal
+
+// Independent register map from ESP-IDF v6.0.2 soc/esp32s3/register/soc/
+// {reg_base,spi_mem_reg,system_reg,efuse_reg,io_mux_reg,gpio_reg}.h.
+priv const CLOCK: u32 = 0x600c0018u32
+priv const RESET: u32 = 0x600c0020u32
+priv const SPI1: u32 = 0x60002000u32
+priv const SPI0: u32 = 0x60003000u32
+priv const EFUSE: u32 = 0x60007000u32
+priv const MUX: u32 = 0x60009004u32
+priv const MATRIX: u32 = 0x60004154u32
+priv const CMD: u32 = SPI1
+priv const ADDR: u32 = SPI1 + 4u32
+priv const CTRL: u32 = SPI1 + 8u32
+priv const CLK: u32 = SPI1 + 20u32
+priv const USER: u32 = SPI1 + 24u32
+priv const USER1: u32 = SPI1 + 28u32
+priv const USER2: u32 = SPI1 + 32u32
+priv const MOSI: u32 = SPI1 + 36u32
+priv const MISO: u32 = SPI1 + 40u32
+priv const MISC: u32 = SPI1 + 52u32
+priv const FCTRL: u32 = SPI1 + 60u32
+priv const W0: u32 = SPI1 + 88u32
+priv const DDR: u32 = SPI1 + 224u32
+priv const RAM_CLK: u32 = SPI0 + 80u32
+priv const TIMING: u32 = SPI0 + 220u32
+priv const CORE: u32 = SPI0 + 236u32
+priv const DST: u32 = 0x3fcb8000u32
+priv const CAPACITY: u32 = 8388608u32
+
+priv fn psram_cells(n: u32) -> Vec<std.cell.Cell<u32>> {
+    let cells = Vec.new<std.cell.Cell<u32>>()
+    for _ in 0u32..n { cells.push(std.cell.Cell.new(0u32)) }
+    cells
+}
+
+// The sparse die stores every aligned address bit and the last word.
+// An unexpected offset must fail instead of folding onto a valid slot.
+priv fn ram_offset(i: u32) -> u32 {
+    if i == 0 { 0u32 } else if i == 22 { CAPACITY - 4u32 } else { 2u32 << i }
+}
+
+priv struct OctalRam {
+    spi1: Vec<std.cell.Cell<u32>> = psram_cells(64u32)
+    spi0: Vec<std.cell.Cell<u32>> = psram_cells(64u32)
+    efuse: Vec<std.cell.Cell<u32>> = psram_cells(23u32)
+    system: Vec<std.cell.Cell<u32>> = psram_cells(3u32)
+    mux: Vec<std.cell.Cell<u32>> = psram_cells(38u32)
+    matrix: Vec<std.cell.Cell<u32>> = psram_cells(12u32)
+    mode: Vec<std.cell.Cell<u32>> = psram_cells(5u32)
+    words: Vec<std.cell.Cell<u32>> = psram_cells(23u32)
+    result: std.cell.Cell<u32> = std.cell.Cell.new(42u32)
+    ticks: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    starts: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    accesses: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    writes: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    mode_writes: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    stuck: u32 = 0
+    delay_at: u32 = 0
+    ignore_mrw: bool = false
+}
+
+priv fn OctalRam.reg(s: OctalRam, addr: u32) -> view std.cell.Cell<u32> {
+    assert (addr & 3u32) == 0
+    if addr >= CLOCK { return s.system[(addr - CLOCK) / 4u32] }
+    if addr >= MUX { return s.mux[(addr - MUX) / 4u32] }
+    if addr >= EFUSE { return s.efuse[(addr - EFUSE) / 4u32] }
+    if addr >= MATRIX { return s.matrix[(addr - MATRIX) / 4u32] }
+    if addr >= SPI0 { return s.spi0[(addr - SPI0) / 4u32] }
+    assert addr >= SPI1
+    s.spi1[(addr - SPI1) / 4u32]
+}
+
+priv fn octal_ram() -> OctalRam {
+    let s = OctalRam {}
+    s.reg(CLOCK).set(2u32)
+    s.reg(EFUSE + 0x54u32).set(0x88u32)
+    s.reg(MISC).set(2u32)
+    s.reg(CTRL).set(0x208000u32)
+    s.reg(CLK).set(0x30103u32)
+    s.reg(USER).set(0x80000000u32)
+    s.reg(TIMING).set(0xb107u32)
+    s.reg(W0).set(0xbabecafeu32)
+    // ESP32-S3 mode fixture, RAM ELF f5c9e10ea225b708 in docs/psram.md.
+    s.mode[0].set(0x0d09u32)
+    s.mode[1].set(0x6093u32)
+    s.mode[2].set(0x40u32)
+    s.mode[4].set(5u32)
+    for pin in 26..38 { s.mux[pin].set(0x1b00u32) }
+    for route in 0..12 { s.matrix[route].set(0x80u32) }
+    s
+}
+
+priv fn OctalRam.check_restored(s: OctalRam) {
+    let before = octal_ram()
+    for i in 0..64 { assert s.spi1[i].get() == before.spi1[i].get() }
+}
+
+// esp-hal 2332dba octal_spi_impl and IDF v6.0.2 esp_psram_impl_octal.c.
+// Decode the wire command from the configured controller at launch.
+priv fn OctalRam.command(s: OctalRam) {
+    let op = s.reg(USER2).get() & 0xffffu32
+    let addr = s.reg(ADDR).get()
+    let tx = (op & 0x8000u32) != 0
+    let mode = (op & 0x4000u32) != 0
+    let bits = if mode { if addr >= 4 { 8u32 } else { 16u32 } } else { 32u32 }
+    let dummy = if tx { if mode { 0u32 } else { 8u32 } } else if mode { 8u32 } else { 18u32 }
+    let phases = if tx { 0xc8000000u32 } else { 0xd0000000u32 }
+    let enable_dummy = if dummy > 0 { 1u32 << 29u32 } else { 0u32 }
+    let edges = if dummy > 0 { dummy - 1u32 } else { 0u32 }
+    assert s.reg(CMD).get() == (1u32 << 18u32)
+    assert (s.reg(MISC).get() & 0xf83u32) == 1
+    assert s.reg(CLK).get() == 0x30103u32 && s.reg(RAM_CLK).get() == 0x30103u32
+    assert (s.reg(TIMING).get() & 0x7e000fffu32) == 0x0400018fu32
+    assert (s.reg(CTRL).get() & 0x01906ff8u32) == 0x2270u32
+    assert s.reg(DDR).get() == 3 && s.reg(FCTRL).get() == 2
+    assert s.reg(USER).get() == (phases | enable_dummy)
+    assert s.reg(USER1).get() == ((31u32 << 26u32) | edges)
+    assert (s.reg(USER2).get() >> 28u32) == 15
+    assert s.reg(if tx { MOSI } else { MISO }).get() == bits - 1u32
+    for pin in 26..38 {
+        if pin == 29 || pin == 30 { continue }
+        let select = if pin < 33 { 0x200u32 } else { 0x4200u32 }
+        assert (s.mux[pin].get() & 0x7200u32) == select
+    }
+    for signal in 0..12 {
+        if signal <= 3 || signal >= 7 { assert (s.matrix[signal].get() & 0x80u32) == 0 }
+    }
+    s.starts.set(s.starts.get() + 1u32)
+    let word = s.reg(W0)
+    if op == 0x4040u32 {
+        assert addr == 0 || addr == 2 || addr == 4 || addr == 8
+        word.set(s.mode[addr / 2u32].get())
+    } else if op == 0xc0c0u32 {
+        assert addr == 0 && (word.get() & 0xffc0u32) == (s.mode[0].get() & 0xffc0u32)
+        if !s.ignore_mrw { s.mode[0].set(word.get()) }
+        s.mode_writes.set(s.mode_writes.get() + 1u32)
+    } else {
+        assert op == 0x8080u32 || op == 0
+        assert addr < CAPACITY && (addr & 3u32) == 0 && (s.mode[0].get() & 63u32) == 0x28u32
+        let slot = 0u32
+        while slot < 23 && ram_offset(slot) != addr { slot = slot + 1u32 }
+        assert slot < 23
+        if tx { s.words[slot].set(word.get()) } else { word.set(s.words[slot].get()) }
+    }
+    s.ticks.set(if s.starts.get() == s.delay_at { 3u32 } else { 2u32 })
+}
+
+priv layer OctalPort(s: view OctalRam): Mmio {
+    fn load(address: u32) -> u32 {
+        assert address >= SPI1 && address <= RESET
+        s.accesses.set(s.accesses.get() + 1u32)
+        if address == CMD && s.ticks.get() != 0 {
+            s.ticks.set(s.ticks.get() - 1u32)
+            if s.ticks.get() == 0 { s.reg(CMD).set(0u32) }
+        }
+        s.reg(address).get()
+    }
+    fn store(address: u32, value: u32) {
+        s.accesses.set(s.accesses.get() + 1u32)
+        s.writes.set(s.writes.get() + 1u32)
+        assert s.ticks.get() == 0 && (address & 3u32) == 0
+        if address == DST {
+            s.result.set(value)
+            return
+        }
+        let pad = address >= MUX + 4u32 * 26u32 && address <= MUX + 4u32 * 37u32 &&
+            address != MUX + 4u32 * 29u32 && address != MUX + 4u32 * 30u32
+        assert (address >= SPI1 && address <= DDR) || address == RAM_CLK || address == TIMING ||
+            (address >= MATRIX && address <= MATRIX + 4u32 * 11u32) || pad
+        if address == s.stuck { return }
+        s.reg(address).set(value)
+        if address == CMD { s.command() }
+    }
+}
+
+test "PSRAM rejects invalid requests before touching the bus" {
+    let s = octal_ram()
+    provide { OctalPort(s) } {
+        assert psram_mode(1, 2) == -1
+        assert psram_probe(0) == -1
+        assert psram_probe(65536) == -1
+        assert psram_write(CAPACITY, 0u32, 2) == -1
+        assert psram_write(3u32, 0u32, 2) == -1
+        assert psram_read(0u32, DST + 2u32, 2) == -1
+        assert psram_read(0u32, MISC, 2) == -1
+        assert psram_read(0xffffffffu32, DST, 2) == -1
+    }
+    assert s.accesses.get() == 0
+}
+
+test "PSRAM reads mode bytes, configures once and restores SPI1 after word IO" {
+    let s = octal_ram()
+    provide { OctalPort(s) } {
+        assert psram_mode(0, 2) == 0xd09
+        assert psram_mode(2, 2) == 0x6093
+        assert psram_mode(4, 2) == 0x40
+        assert psram_mode(8, 2) == 5
+        assert psram_write(0u32, 1u32, 2) == -6
+        assert s.mode_writes.get() == 0 && s.words[0].get() == 0
+        assert psram_probe(2) == CAPACITY.to_i32()
+        assert psram_probe(2) == CAPACITY.to_i32()
+        assert s.mode_writes.get() == 1 && s.mode[0].get() == 0xd28u32
+        assert psram_write(0u32, 0xfeedcafeu32, 2) == 0
+        assert psram_write(CAPACITY - 4u32, 0xffffffffu32, 2) == 0
+        assert psram_read(0u32, DST, 2) == 0 && s.result.get() == 0xfeedcafeu32
+        assert psram_read(CAPACITY - 4u32, DST, 2) == 0 && s.result.get() == 0xffffffffu32
+    }
+    s.check_restored()
+}
+
+test "PSRAM keeps every address bit distinct across a full set of writes" {
+    let s = octal_ram()
+    provide { OctalPort(s) } {
+        assert psram_probe(2) == CAPACITY.to_i32()
+        for i in 0u32..23u32 {
+            let offset = ram_offset(i)
+            assert psram_write(offset, 0xa5948372u32 ^ offset, 2) == 0
+        }
+        for i in 0u32..23u32 {
+            let offset = ram_offset(i)
+            assert s.words[i].get() == (0xa5948372u32 ^ offset)
+            assert psram_read(offset, DST, 2) == 0
+            assert s.result.get() == (0xa5948372u32 ^ offset)
+        }
+    }
+    s.check_restored()
+}
+
+priv fn reject_shadow(addr: u32, bit: u32, expected: i32) {
+    let s = octal_ram()
+    s.reg(addr).set(s.reg(addr).get() ^ (1u32 << bit))
+    provide { OctalPort(s) } { assert psram_probe(2) == expected }
+    assert s.writes.get() == 0
+}
+
+test "PSRAM rejects incompatible eFuse shadows and ownership conflicts before writes" {
+    reject_shadow(EFUSE + 0x54u32, 7u32, -5)
+    reject_shadow(EFUSE + 0x54u32, 3u32, -5)
+    reject_shadow(EFUSE + 0x58u32, 19u32, -5)
+    reject_shadow(EFUSE + 0x3cu32, 9u32, -5)
+    reject_shadow(EFUSE + 0x48u32, 16u32, -5)
+    reject_shadow(EFUSE + 0x4cu32, 0u32, -5)
+    reject_shadow(EFUSE + 0x50u32, 0u32, -5)
+    reject_shadow(EFUSE + 0x50u32, 21u32, -5)
+    reject_shadow(CMD, 18u32, -3)
+    reject_shadow(SPI0, 0u32, -3)
+    reject_shadow(CORE, 1u32, -3)
+    reject_shadow(SPI0 + 64u32, 21u32, -3)
+    reject_shadow(RESET, 1u32, -3)
+    reject_shadow(CLOCK, 1u32, -3)
+    reject_shadow(MISC, 0u32, -3)
+    reject_shadow(MISC, 10u32, -3)
+    reject_shadow(MISC, 8u32, -3)
+}
+
+test "PSRAM detects stuck setup and transmit registers before command launch" {
+    for addr in [MUX + 4u32 * 26u32, MATRIX, TIMING, RAM_CLK, MISC, CTRL, DDR, FCTRL, USER, USER1, USER2, MISO] {
+        let s = octal_ram()
+        s.stuck = addr
+        provide { OctalPort(s) } { assert psram_probe(2) == -4 }
+        assert s.starts.get() == 0
+    }
+    for addr in [MOSI, W0] {
+        let s = octal_ram()
+        s.stuck = addr
+        provide { OctalPort(s) } { assert psram_probe(2) == -4 }
+        assert s.mode_writes.get() == 0
+    }
+}
+
+test "PSRAM rejects incompatible die and latency then restores SPI1" {
+    for bad in [(0u32, 0x1a09u32), (1u32, 0x6013u32), (1u32, 0x6095u32), (1u32, 0x2093u32), (2u32, 0x80u32), (2u32, 0x41u32)] {
+        let s = octal_ram()
+        s.mode[bad.0].set(bad.1)
+        provide { OctalPort(s) } { assert psram_probe(2) == -5 }
+        assert s.mode_writes.get() == 0
+        s.check_restored()
+    }
+}
+
+test "PSRAM preserves reserved mode bits and detects an ignored write" {
+    let s = octal_ram()
+    s.mode[0].set(0xadc9u32)
+    provide { OctalPort(s) } { assert psram_probe(2) == CAPACITY.to_i32() }
+    assert s.mode[0].get() == 0xade8u32
+    let ignored = octal_ram()
+    ignored.ignore_mrw = true
+    provide { OctalPort(ignored) } { assert psram_probe(2) == -6 }
+    assert ignored.mode_writes.get() == 1
+}
+
+test "PSRAM leaves CS1 selected and the destination untouched on a timeout" {
+    let delayed = octal_ram()
+    delayed.mode[0].set(0xd28u32)
+    delayed.delay_at = 4u32
+    provide { OctalPort(delayed) } { assert psram_read(0u32, DST, 2) == -2 }
+    assert delayed.reg(MISC).get() == 1 && delayed.starts.get() == 4 && delayed.result.get() == 42
+    let s = octal_ram()
+    provide { OctalPort(s) } {
+        assert psram_read(0u32, DST, 1) == -2
+        assert s.reg(MISC).get() == 1 && s.starts.get() == 1 && s.result.get() == 42
+        assert psram_probe(2) == -3 && s.starts.get() == 1
+    }
+}

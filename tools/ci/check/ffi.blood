@@ -1,0 +1,55 @@
+namespace check
+
+priv fn symbol(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != 95 && !std.text.is_ascii_alnum(b) { return false }
+    }
+    true
+}
+
+// Look only for @export("name") or a literal assigned to a function declaration.
+priv fn bindings(source: str, mut names: Set<str>) {
+    let fields = source.split("\"")
+    let i: u64 = 1
+    while i + 1 < fields.len() {
+        let before = fields[i - 1].trim_end()
+        let line = before.rfind("\n") ?? 0
+        if (before.ends_with("@export(") || (before.ends_with("=") && before[line..].contains("fn "))) &&
+            symbol(fields[i]) {
+            let _ = names.insert(fields[i].clone())
+        }
+        i = i + 1
+    }
+}
+
+priv fn package_ffi(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Violation } {
+    let manifest = "$dir/package.blood"
+    let actual: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".blood") && entry.name != "package.blood" {
+            bindings(read("$dir/${entry.name}")?, mut actual)
+        }
+    }
+    let count = actual.len()
+    let sections = read(manifest)?.split("symbols:")
+    if sections.len() > 1 {
+        let list = sections[1].trim_start()
+        if sections.len() != 2 || !list.starts_with("[") || !list.contains("]") {
+            fail Violation { detail: "$manifest has a malformed FFI symbols list" }
+        }
+        let fields = list.split("]")[0].split("\"")
+        let i: u64 = 1
+        while i + 1 < fields.len() {
+            if !actual.remove(fields[i]) {
+                fail Violation { detail: "$manifest has a duplicate or unused FFI entry: ${fields[i]}" }
+            }
+            i = i + 2
+        }
+    }
+    if !actual.is_empty() {
+        fail Violation { detail: "$manifest is missing FFI entries: ${actual.items()}" }
+    }
+    std.sys.Stdio.write_out("$manifest: $count FFI entries\n")?
+}

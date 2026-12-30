@@ -1,0 +1,25 @@
+namespace runtime
+
+test "the diagnostic wrapper must only appear in the window stress image" {
+    let names = "00000001 T blood_main\n00000002 T esp32s3_uart_write\n00000003 T esp32s3_uart_flush\n00000004 T esp_blood_load32\n00000005 T esp_blood_store32\n"
+    let wrapped = "${names}00000006 T __wrap_blood_main\n"
+    check_app(names, false)?
+    check_app(wrapped, true)?
+    assert (try check_app(names, true)) is .Err(_)
+    assert (try check_app(wrapped, false)) is .Err(_)
+    for anchor in ["entry_roots", "hello_anchor"] {
+        assert (try check_app("${names}00000007 t $anchor\n", false)) is .Err(_)
+    }
+    assert (try check_app(names.replace("esp_blood_load32", "esp_blood_load32_extra"), false)) is .Err(_)
+}
+
+test "vector checks use exact addresses and the windowed entry call" {
+    let asm = "  1000: 009935 s32e a0, a5, -16\n  1400:\t00ce05  call8 1800 <blood_main>\n"
+    assert inspect(asm, 0x1000).vectors[0]
+    assert inspect(asm, 0x1000).called
+    assert !inspect(asm, 0x2000).vectors[0]
+    assert !inspect(asm.replace("s32e", "l32e"), 0x1000).vectors[0]
+    assert !inspect(asm.replace("s32e", "s32e_bad"), 0x1000).vectors[0]
+    assert !inspect(asm.replace("call8", "call0"), 0x1000).called
+    assert !inspect(asm.replace("blood_main", "blood_main2"), 0x1000).called
+}

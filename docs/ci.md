@@ -1,45 +1,56 @@
 # CI for esp-hal
 
 The [CI workflow](../.github/workflows/ci.yml) runs on pull requests, pushes
-to `main` and manual dispatches. Its Linux job uses Ubuntu 24.04, Bash and
-Python 3.12. After checkout the checks run offline, with no sibling checkout
-or credentials. They parse the Python and shell tools and tests, compare package FFI
-allowlists with imports and exports, then check the ESP32-S3 peripheral
-register snapshot against its lock.
+to `main`, and manual dispatches. The Ubuntu 24.04 job downloads
+[Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27)
+and verifies its SHA-256 digest before extraction. The checks then run
+offline without a sibling checkout or a custom secret. They check the
+tools revision format, source files, shell syntax, package FFI allowlists,
+and the ESP32-S3 register snapshot against its lock.
 
-```sh
-python3 tools/ci/check.py
+To repeat these checks, start in the repository root with Blood 0.0.27
+and a compatible host compiler on `PATH`.
+
+```bash
+work=$(mktemp -d)
+export BLOOD_OFFLINE=1 BLOOD_CACHE_DIR="$work/cache"
+(cd tools/ci/check && blood build --db "$work/check-db" -o "$work/check" check.main)
+"$work/check"
+(cd tests/pac && blood test --db "$work/pac-db" --no-color)
+(cd tests/pac && blood build --db "$work/pac-db" -o "$work/pac" pac_lock.main)
+"$work/pac"
 ```
 
 ## Host and Xtensa checks
 
-In Actions, choose **CI → Run workflow**, select `main` and enable **native**.
-This opt-in job uses macOS 15 ARM64 minutes. It runs host, SDK, peripheral,
-package, runtime and backtrace tests, including ESP32-S3 links and QEMU.
-It uses no ESP-IDF installation and publishes no build outputs.
-A passing Linux job alone provides no compiler or emulation result.
+Choose **CI** and **Run workflow**, select `main`, and enable **native**.
+This job uses a macOS 15 ARM64 runner. It checks out
+[esp-tools](https://github.com/esp-blood/esp-tools) at [tools.rev](../tools.rev).
+For a private dependency, set the `ESP_BLOOD_READ` Actions secret to a
+token with read-only contents access to that repository.
+Checkout does not persist credentials.
 
-To repeat on Apple Silicon with Xcode command line tools, CPython 3.12
-and network access, start in the repository root. Use a new path for the
-installer outside any Git checkout. The first command installs QEMU's
-runtime libraries via Homebrew. These follow the runner's formula versions.
-The installer creates the cache and refuses to replace an existing one.
+To run locally, check out that revision in `../esp-tools`. Use Apple Silicon
+macOS with Xcode command line tools, Homebrew, and network access.
+Choose a fresh cache outside any Git checkout.
 
-```sh
+```bash
 brew install pixman libgcrypt sdl2-compat glib gettext
 work=$(mktemp -d)
 export ESP_BLOOD_CACHE="$work/toolchain"
+export ESP="$PWD/../esp-tools/bin/esp"
+export PATH="${ESP%/*}:$PATH"
 bash tools/ci/install.sh
 bash tools/ci/native.sh
 ```
 
-The [installer](../tools/ci/install.sh) checks SHA-256 digests for the Blood
-and Espressif releases, esptool source and its [Python dependencies](../tools/ci/esptool-macos-arm64.txt).
-The [compiler bootstrap](../tools/bootstrap-compiler.sh) checks its own
-source and seed. Reuse the cache for `native.sh` or remove the temporary
-directory when finished. See [build](build.md) and [standalone](standalone.md)
-for the individual tool and test commands.
+The [installer](../tools/ci/install.sh) verifies the Blood and Espressif
+release digests and refuses to replace an existing cache. The
+[compiler bootstrap](../tools/bootstrap-compiler.sh) verifies its own
+source and seed. Homebrew supplies the QEMU runtime libraries.
 
-The workflow uses read-only repository contents and commit-pinned actions.
-Like [esp-hal CI in esp-rs](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/.github/workflows/ci.yml),
-it cancels superseded runs on the same event and ref.
+The [native suite](../tools/ci/native.sh) runs the SDK, HAL, package,
+runtime, and backtrace checks. It builds ESP32-S3 images with `esp pack`
+and boots test images in QEMU without ESP-IDF. The job publishes no
+artifacts and never accesses a device. See the [build](build.md) and
+[standalone](standalone.md) guides for individual commands.

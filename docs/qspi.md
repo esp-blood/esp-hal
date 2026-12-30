@@ -104,7 +104,7 @@ match Espressif's S3 sources. See also the esp-rs
 [FIFO packing](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/spi/master/low_level/mod.rs#L337-L356)
 and [half-duplex phases](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/spi/master/low_level/mod.rs#L869-L949).
 
-The [simulated MMIO test](../tests/hal/qspi.c) exercises both clock modes,
+The [simulated MMIO test](../tests/hal/qspi.blood) exercises both clock modes,
 pin handoff, header-only frames, every payload length and width, busy
 states, stale completion, timeouts and FIFO errors. Native link checks
 cover Xtensa symbols and runtime dependencies. Measure SCLK, lane order,

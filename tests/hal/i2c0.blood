@@ -1,0 +1,60 @@
+namespace esp32s3_hal
+
+// ESP-IDF v6.0.2 components/soc/esp32s3/register/soc/{reg_base,system_reg}.h.
+// I2C_EXT0 uses bit 7. Clock and reset must leave the other peripherals alone.
+priv const CLOCK_REG: u32 = 0x600c0018
+priv const RESET_REG: u32 = 0x600c0020
+priv const I2C0_GATE: u32 = 1u32 << 7u32
+
+test "I2C0 enables the clock and pulses reset with readback" {
+    provide { ScriptedMmio([
+        rd(CLOCK_REG, 0x40000), wr(CLOCK_REG, 0x40000 | I2C0_GATE),
+        rd(CLOCK_REG, 0x40000 | I2C0_GATE),
+        rd(RESET_REG, 0x11), wr(RESET_REG, 0x11 | I2C0_GATE),
+        rd(RESET_REG, 0x11 | I2C0_GATE),
+        wr(RESET_REG, 0x11), rd(RESET_REG, 0x11),
+    ]) } {
+        assert i2c0_enable() == 0
+    }
+}
+
+test "I2C0 leaves reset untouched if the clock gate stays closed" {
+    provide { ScriptedMmio([
+        rd(CLOCK_REG, 0), wr(CLOCK_REG, I2C0_GATE), rd(CLOCK_REG, 0),
+    ]) } {
+        assert i2c0_enable() == -3
+    }
+}
+
+test "I2C0 rejects duplicate, reserved and out-of-range pads before MMIO" {
+    provide { ScriptedMmio([]) } {
+        assert i2c0_route(47, 47) == -1
+        assert i2c0_route(4, 26) == -1
+        assert i2c0_route(49, 4) == -1
+        assert i2c0_route(-1, 4) == -1
+    }
+}
+
+// ESP32-S3 TRM v1.8 p. 486, IDF v6.0.2 GPIO registers and gpio_sig_map.h.
+// SCL signal 89 and SDA signal 90 must be connected in both directions.
+test "I2C0 routes extended pads and preserves unrelated matrix bits" {
+    provide { ScriptedMmio([
+        rd(0x600042b8, 0xffffffff), wr(0x600042b8, 0xffffffb0),
+        rd(0x600042bc, 0xffffffff), wr(0x600042bc, 0xffffffaf),
+        rd(0x60004614, 0xffffffff), wr(0x60004614, 0xfffff059),
+        rd(0x60004610, 0xffffffff), wr(0x60004610, 0xfffff05a),
+    ]) } {
+        assert i2c0_route(48, 47) == 0
+    }
+}
+
+test "I2C0 routes SCL and SDA on basic pads" {
+    provide { ScriptedMmio([
+        rd(0x600042b8, 0), wr(0x600042b8, 0x84),
+        rd(0x600042bc, 0), wr(0x600042bc, 0x85),
+        rd(0x60004564, 0), wr(0x60004564, 89),
+        rd(0x60004568, 0), wr(0x60004568, 90),
+    ]) } {
+        assert i2c0_route(4, 5) == 0
+    }
+}

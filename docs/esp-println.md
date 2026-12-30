@@ -36,17 +36,15 @@ Use `esp32s3_uart_flush` to retry the drain without duplicating bytes.
 
 ## Check the formatter
 
-With the [host compiler](build.md) installed, run these commands from the SDK root.
+With [host Blood and esp-tools](build.md#select-esp-tools), run the
+service suites from the SDK root.
 
 ```bash
-out=$(mktemp -d)
-./tools/build-library.sh host esp_println esp-println "$out"
-cc -std=c11 -Wall -Wextra -Werror -I"$out" tests/esp-println/host.c "$out/libesp_println.a" -o "$out/test"
-"$out/test"
+esp run tests/packages host
 ```
 
-The [host test](../tests/esp-println/host.c) compares byte streams with
-C formatting across all signed 16-bit values, powers of ten and the
-signed 32-bit limits. It checks partial writes, flush failures, and
-invalid arguments. UART routing, baud rate and timing need separate
-hardware evidence.
+The [Blood test](../tests/esp-println/host.blood) compares bytes captured
+by a mock UART with the host standard library's formatting for all signed
+16-bit values, powers of ten and the signed 32-bit limits. It checks
+partial writes, flush failures and invalid arguments. UART routing, baud
+rate and timing need separate hardware evidence.

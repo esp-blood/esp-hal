@@ -93,7 +93,7 @@ The [S3 buffer limit](https://github.com/espressif/esp-idf/blob/7101770dc6db2667
 is 64 bytes. The [esp-hal FIFO code](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/spi/master/low_level/mod.rs#L313-L410)
 uses little-endian words and handles the final partial word separately.
 
-The [host test](../tests/hal/spi.c) checks all 64 frame lengths, register
+The [host test](../tests/hal/spi.blood) checks all 64 frame lengths, register
 order, invalid parameters, busy hardware, timeouts, late faults and
 single-byte transfers after a full frame. Real loopback, wire timing
 and recovery remain unverified.

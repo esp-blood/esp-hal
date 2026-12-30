@@ -1,0 +1,11 @@
+Package {
+    name: "hal_probe"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "probe_main", "blood_last_trap_code", "puts",
+            "esp_blood_load32", "esp_blood_store32",
+            "esp32s3_gpio_read", "esp32s3_gpio_write", "esp32s3_timer_low",
+        ]
+    }
+}

@@ -1,0 +1,97 @@
+namespace pac_lock
+
+priv struct Problem { message: str, status: u8 = 2 }
+priv struct Options { source: str = "", update: str = "", blood: bool = false, help: bool = false }
+priv struct Pin { revision: str, digest: str }
+
+priv fn lower_hex(s: str, n: u64) -> bool {
+    if s.len() != n { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b) { return false }
+    }
+    true
+}
+
+priv fn parse(args: [str]) -> Options fails { Problem } {
+    let opts = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "-h" || arg == "--help" { opts.help = true; return opts }
+        if arg == "--blood" { opts.blood = true; continue }
+        let flag = arg.split_once("=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        if flag.before != "--source" && flag.before != "--update" {
+            fail Problem { message: "unexpected argument $arg" }
+        }
+        let value = if arg.contains("=") {
+            flag.after
+        } else if i < args.len() && !args[i].starts_with("-") {
+            i += 1
+            args[i - 1].clone()
+        } else {
+            fail Problem { message: "missing value for $arg" }
+        }
+        if value.is_empty() { fail Problem { message: "empty value for $arg" } }
+        if flag.before == "--source" { opts.source = value } else { opts.update = value }
+    }
+    if !opts.update.is_empty() && (opts.source.is_empty() || !lower_hex(opts.update, 40)) {
+        fail Problem { message: "--update needs --source and a full lowercase commit ID" }
+    }
+    opts
+}
+
+priv fn pin_text(pin: Pin) -> str {
+    "esp-pacs ${pin.revision}\npac.blood ${pin.digest}\n"
+}
+
+priv fn locked(raw: [u8], data: [u8]) -> Pin fails { Problem } {
+    let text = std.bytes.to_str(raw) ?? fail Problem { message: "invalid ESP32-S3 pac.lock" }
+    let fields = text.split("\n")
+    if fields.len() != 3 || !fields[2].is_empty() {
+        fail Problem { message: "invalid ESP32-S3 pac.lock" }
+    }
+    let pin = Pin {
+        revision: fields[0].strip_prefix("esp-pacs ") ?? "",
+        digest: fields[1].strip_prefix("pac.blood ") ?? "",
+    }
+    if !lower_hex(pin.revision, 40) || !lower_hex(pin.digest, 64) {
+        fail Problem { message: "invalid ESP32-S3 pac.lock" }
+    }
+    if std.enc.hex_str(std.crypto.sha256(data)) != pin.digest {
+        fail Problem { message: "ESP32-S3 pac.blood differs from pac.lock" }
+    }
+    pin
+}
+
+priv fn identifier(name: str) -> bool {
+    if !name.starts_with("PAC_") || name.len() == 4 { return false }
+    for i in 4..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn assertions(data: str) -> str fails { Problem } {
+    let invalid = Problem { message: "expected PAC declarations", status: 1 }
+    if !std.text.is_ascii(data) { fail invalid }
+    let suite = "namespace esp32s3_hal\ntest \"read every register constant\" {\n"
+    let found = false
+    for line in data.split("\n") {
+        if !line.contains("priv const ") { continue }
+        let declaration = line.strip_prefix("priv const ") ?? fail invalid
+        let parts = declaration.split(": u32 = ")
+        if parts.len() != 2 || !identifier(parts[0]) { fail invalid }
+        let value = parts[1]
+        let literal = value.strip_prefix("0x") ?? fail invalid
+        let digits = literal.strip_suffix("u32") ?? fail invalid
+        if !lower_hex(digits, 8) { fail invalid }
+        suite.push("    assert ${parts[0]} == $value\n")
+        found = true
+    }
+    if !found { fail invalid }
+    suite.push("}\n")
+    suite
+}

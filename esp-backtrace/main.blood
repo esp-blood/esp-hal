@@ -1,0 +1,38 @@
+namespace backtrace
+
+priv struct Invalid { reason: str }
+
+priv fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+priv fn lookup(table: Map<str, u64>, name: str) -> u64 fails { Invalid } {
+    let .Some(value) = table.lookup(name) else {
+        fail Invalid { reason: "missing register, symbol or address '$name'" }
+    }
+    value
+}
+
+priv fn hex(value: u64) -> str { std.text.fmt_hex_u64(value, 8) }
+
+priv const USAGE: str = "usage: esp run esp-backtrace ELF MONITOR"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out("$USAGE\nSymbolize one stopped ESP32-S3 CPU0 from a QEMU monitor capture.\n")?
+        return 0
+    }
+    if args.len() != 2 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try {
+        let raw = read_monitor(args[1])?
+        let image = read_image(std.sys.Fs.resolve(args[0])?)?
+        let cpu = snapshot(raw)?
+        let frames = trace(image, cpu)?
+        std.sys.Stdio.write_out(symbolize(image, frames)?)?
+        0
+    } catch {
+        Invalid { reason } => { std.sys.Stdio.eprintln("backtrace: $reason"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("backtrace: $path ($kind)"); 1 },
+    }
+}

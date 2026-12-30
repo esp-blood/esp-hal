@@ -1,0 +1,150 @@
+namespace backtrace_check
+
+priv struct Failure { reason: str }
+priv struct Fixture { esp: str, work: str }
+
+priv fn run(tool: str, args: [str]) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command(tool)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) {
+        fail Failure { reason: "$tool failed (${result.status})\n${result.stdout}${result.stderr}" }
+    }
+}
+
+// The assembly cases exercise call4, call8 and call12. The Blood case
+// deliberately faults in an exported function with no intermediate frames.
+priv fn capture(esp: str, work: str, depth: Option<u64>) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let rt = "esp-rt/esp32s3"
+    let here = "tests/esp-backtrace"
+    let elf = "$work/nested.elf"
+    let bin = "$work/nested.bin"
+    let monitor = "$work/monitor.txt"
+    let inputs: Vec<str> = ["-g", "-nostdlib", "-static", "-Wl,--gc-sections", "-T",
+                            "$rt/ram.ld", "$rt/start.S", "-o", elf.clone()]
+    if depth is .Some(n) {
+        inputs.push("-DDEPTH=$n")
+        inputs.push("$here/nested.S")
+    } else {
+        run("tools/build-library.sh", ["esp32s3", "crash", "$here/crash", "$work/app"])?
+        inputs.push("$work/app/libcrash.a")
+    }
+    run("xtensa-esp32s3-elf-gcc", inputs)?
+    run(esp, ["pack", elf.clone(), bin.clone()])?
+    // esp qemu checks one ROM entry at _start and a stopped CPU0 at __faulted.
+    let args: Vec<str> = ["qemu", elf, bin, "--symbol", "__faulted", "--capture", monitor.clone()]
+    if (depth ?? 0) > 0 {
+        args.push("--stack")
+        args.push("512")
+    }
+    run(esp, args)?
+    std.sys.Fs.read_text(monitor)?
+}
+
+priv fn decode(fixture: Fixture, raw: str, expected_error: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let path = "${fixture.work}/check.txt"
+    std.sys.write_text(path, raw)?
+    let cmd = std.sys.command(fixture.esp)
+    for arg in ["run", "esp-backtrace", "${fixture.work}/nested.elf", path] { std.sys.arg(mut cmd, arg) }
+    // A first successful run can build the decoder and the ELF verifier.
+    std.sys.timeout(mut cmd, if expected_error.is_empty() { 120_000_000_000 } else { 10_000_000_000 })
+    let result = std.sys.Process.run_status(cmd)?
+    if expected_error.is_empty() && result.status == .Code(0) { return result.stdout }
+    if !expected_error.is_empty() && result.status != .Code(0) && result.stdout.is_empty()
+        && result.stderr.contains(expected_error) && !result.stderr.contains("Traceback") {
+        return ""
+    }
+    fail Failure { reason: "unexpected decoder result for '$expected_error' (${result.status})\n${result.stdout}${result.stderr}" }
+}
+
+priv fn change(raw: str, register: str, value: str) -> str fails { Failure } {
+    let key = "$register="
+    let pos = raw.find(key) ?? raw.len()
+    let end = pos + key.len() + 8
+    if end > raw.len() { fail Failure { reason: "fixture missing $register" } }
+    raw.replace(raw[pos..end], "$key$value")
+}
+
+priv fn check(esp: str, depth: Option<u64>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.with_prefix("esp-backtrace")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let fixture = Fixture { esp: esp.clone(), work: tmp.path() }
+    let raw = capture(esp, fixture.work, depth)?
+    let trace = decode(fixture, raw, "")?
+    let expected = Vec.new<str>()
+    if depth is .Some(n) {
+        expected.push("leaf")
+        for _ in 0..=n { expected.push("recurse") }
+        if !trace.contains("nested.S:") { fail Failure { reason: "missing assembly source lines" } }
+    }
+    expected.push("blood_main")
+    expected.push("_start")
+    let lines = trace.trim().split("\n")
+    let spills = (depth ?? 0) > 0
+    if lines.len() != expected.len() || trace.contains(" spill ") != spills {
+        fail Failure { reason: "unexpected trace\n$trace" }
+    }
+    let stack = Vec.new<str>()
+    for i in 0..lines.len() {
+        let fields = lines[i].split(" ")
+        if fields.len() != 7 || fields[0] != "#$i" || fields[4] != expected[i] || fields[5] != "at" {
+            fail Failure { reason: "unexpected frame $i\n$trace" }
+        }
+        stack.push(fields[2].clone())
+    }
+    if spills {
+        // esp-rt/esp32s3/ram.ld reserves the CPU0 stack in 0x3fccxxxx.
+        let stripped = ""
+        for line in raw.lines() {
+            if !line.starts_with("000000003fcc") && !line.starts_with("3fcc") {
+                stripped.push("$line\n")
+            }
+        }
+        let _ = decode(fixture, stripped, "missing stack")?
+        // Leave the saved SP in range, pointing back at the same frame.
+        let root = stack[stack.len() - 1]
+        let child = stack[stack.len() - 2]
+        let cycle = raw.replace(" 0x00000000 0x$root", " 0x00000000 0x$child")
+        let _ = decode(fixture, cycle, "stack")?
+    } else {
+        std.sys.Stdio.write_out(trace)?
+    }
+    let _ = decode(fixture, "$raw$raw", "CPU0")?
+    let _ = decode(fixture, change(raw, "PC", "00000000")?, "fault handler")?
+    let _ = decode(fixture, change(raw, "EPS6", "00040010")?, "exception")?
+    // Corrupt the visible SP and its physical alias together.
+    let base = (raw.find("WINDOWBASE=") ?? raw.len()) + "WINDOWBASE=".len() + 7
+    if base >= raw.len() { fail Failure { reason: "fixture missing WINDOWBASE" } }
+    let .Some(group) = std.enc.hex_nibble(raw.byte(base)) else { fail Failure { reason: "bad WINDOWBASE" } }
+    let index = group * 4 + 1
+    let alias = if index < 10 { "AR0$index" } else { "AR$index" }
+    let bad_sp = change(change(raw, "A01", "00000011")?, alias, "00000011")?
+    let _ = decode(fixture, bad_sp, "stack")?
+    let _ = decode(fixture, change(raw, "WINDOWSTART", "00000000")?, "window")?
+    let _ = decode(fixture, change(raw, "EPC6", "11111111")?, "fault PC")?
+    let _ = decode(fixture, change(raw, "A00", "deadbeef")?, "register")?
+    let _ = decode(fixture, "$raw\nPC=00000000\n", "duplicate register")?
+    let _ = decode(fixture, "$raw\n00000000: 0x00000000\n00000000: 0x00000000\n", "duplicate memory")?
+    std.sys.Stdio.write_out("ESP32-S3 backtrace passed ${lines.len()} frames and corrupt capture checks\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(esp) = std.sys.Env.var("ESP") else {
+        std.sys.Stdio.eprintln("usage: esp run tests/esp-backtrace")
+        return 2
+    }
+    try {
+        check(esp, .Some(0))?
+        check(esp, .Some(20))?
+        check(esp, .None)?
+        0
+    } catch {
+        Failure { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 },
+        std.Malformed { at } => { std.sys.Stdio.eprintln("invalid UTF-8 at byte $at"); 1 },
+    }
+}

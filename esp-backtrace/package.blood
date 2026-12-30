@@ -1,0 +1,4 @@
+Package {
+    name: "backtrace"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

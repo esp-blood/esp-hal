@@ -1,0 +1,356 @@
+namespace esp32s3_hal
+
+// ESP32-S3 TRM v1.8 §37.3, §37.6 and ESP-IDF v6.0.2
+// soc/esp32s3/{register/soc/{reg_base,system_reg,gpio_reg,rmt_reg}.h,
+// include/soc/gpio_sig_map.h}. Keep the TX0 model independent of the PAC.
+priv const TX0_CLOCK: u32 = 0x600c0018
+priv const TX0_RESET: u32 = 0x600c0020
+priv const TX0_GATE: u32 = 1u32 << 9u32
+priv const TX0_PAD4: u32 = 0x60004564
+priv const TX0_PAD40: u32 = 0x600045f4
+priv const TX0_CONF: u32 = 0x60016020
+priv const TX0_STATUS: u32 = 0x60016050
+priv const TX0_RAW: u32 = 0x60016070
+priv const TX0_ENABLE: u32 = 0x60016078
+priv const TX0_CLEAR: u32 = 0x6001607c
+priv const TX0_SYS: u32 = 0x600160c0
+priv const TX0_DIV_RESET: u32 = 0x600160c8
+priv const TX0_RAM: u32 = 0x60016800
+priv const TX0_CONFIG: u32 = 0x10240
+priv const TX0_XTAL: u32 = 0x87040003
+priv const TX0_STOP: u32 = 1u32 << 7u32
+priv const TX0_UPDATE: u32 = 1u32 << 24u32
+priv const TX0_ACTIVE: u32 = 1u32 << 22u32
+priv const TX0_END: u32 = 1
+priv const TX0_ERR: u32 = 16
+priv const TX0_EMPTY: u32 = 1u32 << 25u32
+priv const TX0_OVERFLOW: u32 = 1u32 << 26u32
+priv const TX0_PULSE: u32 = 0x00128007
+
+priv fn tx0_word(index: u64) -> u32 {
+    let pulses = [TX0_PULSE, 0x80068006, 0xffffffff, 0x00060006]
+    pulses[index % 4]
+}
+
+@derive(Copy, Eq)
+priv enum Tx0Phase { Idle, Divider, Pointer, Sync, Running, StopRequested, Stopping }
+@derive(Copy, Eq)
+priv enum Tx0Drop { None, Clock, Source, Config, Ram, Clear }
+@derive(Copy)
+priv struct Tx0Regs {
+    clocks: u32 = 0x8001
+    resets: u32 = 0x4002
+    source: u32 = 0
+    conf: u32 = 0
+    status: u32 = 0
+    raw: u32 = 0
+    ram: [u32; 48] = [0u32; 48]
+    disabled: bool = false
+    phase: Tx0Phase = .Idle
+    drop: Tx0Drop = .None
+    interrupt: u32 = 0
+    fault: u32 = 0
+    expected_pad: u32 = 0
+    length: u64 = 1
+    complete_at: u32 = 0
+    stop_at: u32 = 0
+    polls: u32 = 0
+    stop_polls: u32 = 0
+    accessed: bool = false
+    wrote: bool = false
+    reset_count: u32 = 0
+    starts: u32 = 0
+    stops: u32 = 0
+    routes: u32 = 0
+}
+
+priv fn Tx0Regs.empty(r: Tx0Regs) {
+    assert r.phase == .Idle && r.raw == 0x20
+    for word in r.ram { assert word == 0 }
+}
+
+priv fn Tx0Regs.in_ram(r: Tx0Regs, address: u32) -> bool {
+    if address < TX0_RAM || address >= TX0_RAM + 48u32 * 4u32 { return false }
+    assert address % 4 == 0 && r.phase == .Idle && (r.status & TX0_ACTIVE) == 0
+    assert r.source == TX0_XTAL && r.conf == TX0_CONFIG && r.disabled
+    true
+}
+
+priv fn Tx0Regs.read(mut r: Tx0Regs, address: u32) -> u32 {
+    if address == TX0_CLOCK { return r.clocks }
+    if address == TX0_RESET { return r.resets }
+    assert (r.clocks & TX0_GATE) != 0 && (r.resets & TX0_GATE) == 0
+    if r.in_ram(address) { return r.ram[((address - TX0_RAM) / 4u32).to_u64()] }
+    if address == TX0_SYS { return r.source }
+    if address == TX0_STATUS { return r.status }
+    if address == TX0_CONF {
+        if r.phase == .Stopping {
+            r.stop_polls = r.stop_polls + 1
+            if r.stop_polls == r.stop_at {
+                r.conf = r.conf & ~TX0_STOP
+                r.status = r.status & ~TX0_ACTIVE
+                r.phase = .Idle
+            }
+        }
+        return r.conf
+    }
+    if address == TX0_RAW {
+        if r.phase == .Running {
+            r.polls = r.polls + 1
+            if r.polls == r.complete_at {
+                r.raw = r.raw | r.interrupt
+                r.status = r.status | r.fault
+                if r.interrupt == TX0_END && r.fault == 0 {
+                    r.status = 0
+                    r.phase = .Idle
+                }
+            }
+        }
+        return r.raw
+    }
+    assert (address == TX0_PAD4 || address == TX0_PAD40) && address == r.expected_pad
+    0x5a5affffu32
+}
+
+priv fn Tx0Regs.command(mut r: Tx0Regs, value: u32) {
+    assert r.source == TX0_XTAL && r.disabled
+    if value == TX0_CONFIG {
+        assert r.phase == .Idle
+    } else if value == (TX0_CONFIG | 6u32) {
+        assert r.phase == .Divider
+        r.phase = .Pointer
+    } else if value == (TX0_CONFIG | TX0_UPDATE) {
+        assert r.phase == .Idle || r.phase == .Pointer
+        if r.phase == .Pointer { r.phase = .Sync }
+    } else if value == (TX0_CONFIG | 1u32) {
+        assert r.phase == .Sync
+        r.phase = .Running
+        r.status = TX0_ACTIVE
+        r.polls = 0
+        r.starts = r.starts + 1
+    } else if value == (TX0_CONFIG | TX0_STOP) {
+        assert r.phase == .Idle || r.phase == .Running || r.phase == .Stopping
+        r.phase = .StopRequested
+    } else {
+        assert value == (TX0_CONFIG | TX0_STOP | TX0_UPDATE) && r.phase == .StopRequested
+        r.phase = .Stopping
+        r.stop_polls = 0
+        r.stops = r.stops + 1
+    }
+    if r.drop != .Config { r.conf = value & ~(TX0_UPDATE | 7u32) }
+}
+
+priv fn Tx0Regs.write(mut r: Tx0Regs, address: u32, value: u32) {
+    if address == TX0_CLOCK {
+        assert value == (0x8001u32 | TX0_GATE)
+        if r.drop != .Clock { r.clocks = value }
+        return
+    }
+    assert (r.clocks & TX0_GATE) != 0
+    if address == TX0_RESET {
+        assert (value & ~TX0_GATE) == 0x4002
+        if (value & TX0_GATE) != 0 {
+            r.reset_count = r.reset_count + 1
+            r.phase = .Idle
+            r.source = 0
+            r.conf = 0
+            r.status = 0
+            r.disabled = false
+            r.raw = 0x31
+            r.ram = [TX0_PULSE; 48]
+        } else {
+            assert (r.resets & TX0_GATE) != 0
+        }
+        r.resets = value
+        return
+    }
+    assert (r.resets & TX0_GATE) == 0
+    if r.in_ram(address) {
+        if r.drop != .Ram { r.ram[((address - TX0_RAM) / 4u32).to_u64()] = value }
+    } else if address == TX0_SYS {
+        assert value == TX0_XTAL
+        if r.drop != .Source { r.source = value }
+    } else if address == TX0_ENABLE {
+        assert value == 0
+        r.disabled = true
+    } else if address == TX0_CLEAR {
+        assert value == (TX0_END | TX0_ERR) && r.phase == .Idle
+        if r.drop != .Clear { r.raw = r.raw & ~value }
+    } else if address == TX0_DIV_RESET {
+        assert r.phase == .Idle && value == 1 && r.raw == 0x20
+        assert r.length > 0 && r.length < 48 && r.ram[r.length] == 0
+        for i in 0..r.length { assert r.ram[i] == tx0_word(i) }
+        r.phase = .Divider
+    } else if address == TX0_CONF {
+        r.command(value)
+    } else {
+        assert (address == TX0_PAD4 || address == TX0_PAD40) && address == r.expected_pad
+        assert value == 0x5a5af051
+        r.routes = r.routes + 1
+    }
+}
+
+priv service Tx0 {
+    fn get() -> Tx0Regs
+    fn set(state: Tx0Regs)
+    fn check(result: i32, expected: i32)
+}
+
+priv layer RmtFake: Mmio, Tx0 {
+    let cell: std.cell.Cell<Tx0Regs> = std.cell.Cell.new(Tx0Regs {})
+    fn get() -> Tx0Regs { cell.get() }
+    fn set(state: Tx0Regs) { cell.set(state) }
+    fn check(result: i32, expected: i32) {
+        let r = cell.get()
+        assert result == expected
+        if expected == -1 { assert !r.accessed }
+        if expected == -3 && r.drop == .None { assert !r.wrote }
+        r.accessed = false
+        r.wrote = false
+        cell.set(r)
+    }
+    fn load(address: u32) -> u32 {
+        let r = cell.get()
+        r.accessed = true
+        let value = r.read(address)
+        cell.set(r)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let r = cell.get()
+        r.accessed = true
+        r.wrote = true
+        r.write(address, value)
+        cell.set(r)
+    }
+}
+
+test "RMT rejects invalid polling budgets, pins, lengths and pulse durations before MMIO" {
+    provide { RmtFake } {
+        for bad in [std.i32.MIN, -1, 0, 65536, 65537, std.i32.MAX] {
+            Tx0.check(rmt_stop(bad), -1)
+            Tx0.check(rmt_send(1, bad), -1)
+        }
+        for bad in [0i32, 26, 46, std.i32.MAX] { Tx0.check(rmt_route(bad), -1) }
+        for bad in [-1i32, 47, std.i32.MAX] { Tx0.check(rmt_stage(bad, TX0_PULSE), -1) }
+        for bad in [0i32, 48, std.i32.MAX] { Tx0.check(rmt_send(bad, 1), -1) }
+        for i in 0..6u32 {
+            Tx0.check(rmt_stage(0, 0xffff8000u32 | i), -1)
+            Tx0.check(rmt_stage(0, 0x8000ffffu32 | (i << 16u32)), -1)
+        }
+        Tx0.check(rmt_route(4), -3)
+        Tx0.check(rmt_stage(0, TX0_PULSE), -3)
+        Tx0.check(rmt_send(1, 1), -3)
+        Tx0.check(rmt_stop(1), -3)
+    }
+}
+
+test "RMT checks initialization, routing, busy hardware, incomplete frames and sticky events" {
+    provide { RmtFake } {
+        Tx0.set(.{ drop: .Clock })
+        Tx0.check(rmt_init(), -3)
+        assert Tx0.get().reset_count == 0
+        Tx0.set(.{ drop: .Source, ..Tx0.get() })
+        Tx0.check(rmt_init(), -3)
+        Tx0.set(.{ drop: .Config, ..Tx0.get() })
+        Tx0.check(rmt_init(), -3)
+        Tx0.set(.{ drop: .Ram, ..Tx0.get() })
+        Tx0.check(rmt_init(), -4)
+        Tx0.set(.{ drop: .None, ..Tx0.get() })
+        Tx0.check(rmt_init(), 0)
+        assert Tx0.get().reset_count == 4
+        Tx0.get().empty()
+
+        Tx0.set(.{ expected_pad: TX0_PAD4, ..Tx0.get() })
+        Tx0.check(rmt_route(4), 0)
+        assert Tx0.get().routes == 1
+        Tx0.set(.{ expected_pad: TX0_PAD40, ..Tx0.get() })
+        Tx0.check(rmt_route(40), 0)
+        let ready = Tx0.get()
+        assert ready.routes == 2
+        Tx0.set(.{ status: TX0_ACTIVE, ..ready })
+        Tx0.check(rmt_stage(0, TX0_PULSE), -3)
+        Tx0.check(rmt_route(4), -3)
+        Tx0.check(rmt_send(1, 1), -3)
+        Tx0.check(rmt_init(), -3)
+        Tx0.set(.{ source: TX0_XTAL ^ 0x10u32, ..ready })
+        Tx0.check(rmt_send(1, 1), -3)
+        Tx0.set(.{ conf: TX0_CONFIG | 8u32, ..ready })
+        Tx0.check(rmt_stage(0, TX0_PULSE), -3)
+        Tx0.set(.{ resets: ready.resets | TX0_GATE, ..ready })
+        Tx0.check(rmt_stop(1), -3)
+
+        Tx0.set(.{ drop: .Ram, ..ready })
+        Tx0.check(rmt_stage(0, TX0_PULSE), -4)
+        Tx0.set(.{ drop: .None, ..Tx0.get() })
+        Tx0.check(rmt_stage(1, TX0_PULSE), 0)
+        Tx0.check(rmt_send(2, 1), -3)
+        Tx0.set(.{ raw: Tx0.get().raw | TX0_END, drop: .Clear, ..Tx0.get() })
+        Tx0.check(rmt_stage(0, TX0_PULSE), 0)
+        Tx0.check(rmt_send(1, 1), -4)
+        assert Tx0.get().starts == 0
+    }
+}
+
+test "RMT terminates all 47 frame lengths, polls to completion and clears the whole block" {
+    provide { RmtFake } {
+        Tx0.check(rmt_init(), 0)
+        Tx0.set(.{ complete_at: 3, interrupt: TX0_END, ..Tx0.get() })
+        for length in 1..48u64 {
+            for i in 0..length {
+                Tx0.check(rmt_stage(i.to_i32(), tx0_word(i)), 0)
+            }
+            // Leave a stale pulse just past the requested frame whenever possible.
+            if length < 47 { Tx0.check(rmt_stage(length.to_i32(), TX0_PULSE), 0) }
+            let stale = Tx0.get().raw | TX0_END | TX0_ERR
+            Tx0.set(.{ length, raw: stale, ..Tx0.get() })
+            Tx0.check(rmt_send(length.to_i32(), 3), 0)
+            let done = Tx0.get()
+            assert done.polls == 3 && done.starts == length.to_u32() && done.stops == 0
+            done.empty()
+            Tx0.check(rmt_send(1, 1), -3)
+        }
+    }
+}
+
+test "RMT aborts timeouts and faults, preserving RAM until a stop completes" {
+    provide { RmtFake } {
+        Tx0.check(rmt_init(), 0)
+        Tx0.set(.{ stop_at: 2, complete_at: 3, interrupt: TX0_END, ..Tx0.get() })
+        Tx0.check(rmt_stage(0, TX0_PULSE), 0)
+        Tx0.check(rmt_send(1, 2), -2)
+        let timeout = Tx0.get()
+        assert timeout.polls == 2 && timeout.stop_polls == 2 && timeout.stops == 1
+        timeout.empty()
+
+        let interrupts = [TX0_ERR, TX0_ERR | TX0_END, TX0_END, 0u32]
+        let faults = [0u32, 0, TX0_EMPTY, TX0_OVERFLOW]
+        for i in 0..4u64 {
+            let before = Tx0.get()
+            Tx0.set(.{ complete_at: 1, interrupt: interrupts[i], fault: faults[i], ..before })
+            Tx0.check(rmt_stage(0, TX0_PULSE), 0)
+            Tx0.check(rmt_send(1, 3), -4)
+            assert Tx0.get().stop_polls == 2 && Tx0.get().stops == before.stops + 1
+            Tx0.get().empty()
+            if faults[i] != 0 {
+                Tx0.check(rmt_stage(0, TX0_PULSE), -4)
+                Tx0.check(rmt_init(), 0)
+            }
+        }
+
+        Tx0.check(rmt_stage(0, TX0_PULSE), 0)
+        Tx0.set(.{ drop: .Ram, ..Tx0.get() })
+        Tx0.check(rmt_stop(2), -4)
+        Tx0.set(.{ drop: .None, ..Tx0.get() })
+        Tx0.check(rmt_init(), 0)
+        Tx0.set(.{ stop_at: 0, complete_at: 0, ..Tx0.get() })
+        Tx0.check(rmt_stage(0, TX0_PULSE), 0)
+        Tx0.check(rmt_send(1, 2), -5)
+        let stuck = Tx0.get()
+        assert stuck.ram[0] == TX0_PULSE && stuck.polls == 2 && stuck.stop_polls == 2
+        Tx0.check(rmt_stage(0, TX0_PULSE), -3)
+        Tx0.set(.{ stop_at: 1, ..Tx0.get() })
+        Tx0.check(rmt_stop(1), 0)
+        Tx0.get().empty()
+    }
+}

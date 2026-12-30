@@ -1,0 +1,107 @@
+namespace backtrace
+
+// Espressif QEMU esp-develop-9.2.2-20250817, target/xtensa/translate.c.
+// Keep the stream as bytes. Monitor input echo can contain terminal controls.
+priv struct Snapshot {
+    regs: Map<str, u64>
+    memory: Map<u64, u64>
+}
+
+priv fn read_monitor(path: str) -> std.bytes.Bytes needs { std.sys.Fs }
+    fails { Invalid, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(fd, 0, 1_048_577, mut raw)?
+    require(size <= 1_048_576, "monitor capture exceeds 1 MiB")?
+    raw
+}
+
+priv fn parse_hex(data: [u8], lowercase: bool) -> Option<u64> {
+    if data.len() == 0 || data.len() > 16 { return .None }
+    let value: u64 = 0
+    for c in data {
+        if lowercase && c >= 'A' && c <= 'F' { return .None }
+        let digit = std.enc.hex_nibble(c)?
+        value = (value << 4) | digit.to_u64()
+    }
+    .Some(value)
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// Register names are uppercase words. Match an entire eight-digit value,
+// including at the end of a line. In particular PC must not match EPC6.
+priv fn registers(line: [u8], mut regs: Map<str, u64>) fails { Invalid } {
+    let pos: u64 = 0
+    while pos < line.len() {
+        let eq = std.bytes.find_byte(line, pos, line.len(), '=')
+        if eq + 9 > line.len() { break }
+        pos = eq + 1
+        let start = eq
+        while start > 0 && word(line[start - 1]) { start -= 1 }
+        if start == eq || line[start] < 'A' || line[start] > 'Z' { continue }
+        if eq + 9 < line.len() && word(line[eq + 9]) { continue }
+        let key = std.text.from_utf8_slice(line[start..eq]) ?? ""
+        if std.text.ascii_upper_str(key) != key { continue }
+        let .Some(value) = parse_hex(line[eq + 1..eq + 9], false) else { continue }
+        require(!regs.contains(key), "duplicate register $key")?
+        regs.insert(key, value)
+    }
+}
+
+// xp /Nwx prints an address and one or more fixed-width " 0x12345678"
+// words. Ignore lines with trailing junk instead of ingesting a partial row.
+priv fn memory_row(line: [u8], mut memory: Map<u64, u64>) fails { Invalid } {
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if colon < 8 || colon > 16 || line.len() < colon + 12 { return }
+    let .Some(base) = parse_hex(line[..colon], true) else { return }
+    let row = line[colon + 1..]
+    if row.len() % 11 != 0 { return }
+    let values = Vec.new<u64>()
+    for i in 0..row.len() / 11 {
+        let at = i * 11
+        if row[at] != ' ' || row[at + 1] != '0' || row[at + 2] != 'x' { return }
+        let .Some(value) = parse_hex(row[at + 3..at + 11], true) else { return }
+        values.push(value)
+    }
+    for i in 0..values.len() {
+        require(base <= std.u64.MAX - i * 4, "memory address overflow")?
+        let address = base + i * 4
+        require(!memory.contains(address), "duplicate memory word")?
+        memory.insert(address, values[i])
+    }
+}
+
+priv fn snapshot(raw: [u8]) -> Snapshot fails { Invalid } {
+    let cpu = std.bytes.find(raw, 0, raw.len(), "CPU#0")
+    require(cpu < raw.len() && std.bytes.find(raw, cpu + 5, raw.len(), "CPU#0") == raw.len()
+        && std.bytes.find(raw, 0, raw.len(), "CPU#1") == raw.len(), "expected one CPU0 snapshot")?
+    let regs = Map.new<str, u64>()
+    let memory = Map.new<u64, u64>()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        let end = std.bytes.next_line(raw, mut pos)
+        registers(raw[start..end], mut regs)?
+        memory_row(raw[start..end], mut memory)?
+    }
+    Snapshot { regs, memory }
+}
+
+priv fn reg(cpu: Snapshot, name: str) -> u64 fails { Invalid } {
+    lookup(cpu.regs, name)?
+}
+
+priv fn load(cpu: Snapshot, address: u64) -> u64 fails { Invalid } {
+    let .Some(value) = cpu.memory.lookup(address) else {
+        fail Invalid { reason: "missing register, symbol or address 0x${hex(address)}" }
+    }
+    value
+}
+
+priv fn physical(index: u64) -> str {
+    if index < 10 { "AR0$index" } else { "AR$index" }
+}

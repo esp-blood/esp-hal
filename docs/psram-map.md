@@ -61,7 +61,7 @@ The [esp-hal S3 driver](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb
 provides the octal phase and MMU reference. Espressif's 20241011
 `esp32s3_rev0_rom.elf` supplies the default DCache layout and sync parameters.
 
-The [host tests](../tests/hal/psram_map.c) model the cache and backing storage
-separately. `./tests/check-hal.sh host` runs them under both ABI profiles.
+The [host tests](../tests/hal/psram_map.blood) model the cache and backing storage
+separately. `./tests/check-hal.sh host` runs them with a mock `Mmio` layer.
 The target archive checks in [the HAL guide](hal.md) establish linkage.
 Physical memory integrity, clock margins and repeatability require board tests.

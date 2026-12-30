@@ -49,10 +49,10 @@ restricts volatile intrinsics to trusted packages. [Two assembly routines](../es
 implement the windowed ABI with `memw` followed by a single aligned word
 load or store. They contain no pin or register policy.
 
-- [Host tests](../tests/hal/gpio.c) replace both memory operations with
+- [Host tests](../tests/hal/gpio.blood) replace both memory operations with
   fakes. For 67 pin inputs they check two reads, two valid-level writes and
   four invalid-level writes each. They check final addresses, masks, exact
-  access counts, trap status, and rejection before any access.
+  access counts and rejection before any access.
 - [Target tests](../tests/check-hal.sh) link the archive into an Xtensa
   relocatable object and inspect its architecture, register literals, relocation
   targets and load/store instructions. The [runtime checks](native-hal.md)

@@ -23,11 +23,19 @@ flowchart LR
     E["Blood application"] --> C
     F["esp-alloc, esp-rtos, esp-println"] --> C
     C --> G["ELF"]
-    G --> H["esptool"]
-    H --> I["ROM boot in QEMU"]
+    G --> H["esp pack"]
+    H --> K["esp verify"]
+    G --> K
+    K --> I["ROM boot via esp qemu"]
     G --> J["esp-backtrace on host"]
     I -->|Stopped CPU capture| J
 ```
+
+On Apple Silicon macOS, host Blood 0.0.27 runs the shared commands in
+[esp-tools](build.md#select-esp-tools). The [pin](../tools.rev) selects
+the revision used for this SDK. `esp build` coordinates the compiler,
+Xtensa assembler, linker, image packer and independent verifier. The
+[standalone guide](standalone.md) shows how to build and boot a program.
 
 The [PAC snapshot](pac.md) contains generated Blood constants for offline
 builds. [esp-blood/esp-pacs](https://github.com/esp-blood/esp-pacs) owns
@@ -62,9 +70,10 @@ Xtensa. The [ESP-IDF integration](https://github.com/esp-blood/esp-idf)
 imports the archive and exposes the generated header through CMake.
 The application implements service callbacks.
 
-The [ABI fixture](../tests/abi) exercises a C to Blood call and a callback
-to C on the host. The target check verifies the machine type and symbol
-references in the archive. The application must check the final link,
+The [host fixture](../tests/abi/host) links a Blood caller and a separate
+Blood archive through the C ABI. A callback returns the complement of
+each signed argument. The target check verifies the machine type and
+symbol references in the archive. The application must check the final link,
 stack budget and runtime behavior.
 
 ## Repository boundary

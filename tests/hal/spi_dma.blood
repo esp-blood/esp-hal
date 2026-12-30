@@ -1,0 +1,351 @@
+namespace esp32s3_hal
+
+// Independent SPI2 and GDMA model. ESP32-S3 TRM v1.8 §§3.4, 3.8, 30.5 and IDF
+// v6.0.2 components/soc/esp32s3/register/soc/{reg_base,gdma_reg,system_reg,spi_reg}.h.
+priv const CLK0: u32 = 0x600c0018u32
+priv const RST1: u32 = CLK0 + 12u32
+priv const SPI: u32 = 0x60024000u32
+// Word offsets from SPI2_CMD.
+priv const USER: u32 = 4u32
+priv const DLEN: u32 = 7u32
+priv const CONF: u32 = 12u32
+priv const INT_ENA: u32 = 13u32
+priv const CLEAR: u32 = 14u32
+priv const RAW: u32 = 15u32
+priv const W0: u32 = 38u32
+priv const SLAVE: u32 = 56u32
+priv const CLK_GATE: u32 = 58u32
+priv const UPDATE: u32 = 1u32 << 23u32
+priv const USR: u32 = 1u32 << 24u32
+priv const ENABLE: u32 = 0x18000000u32
+priv const DONE: u32 = 1u32 << 12u32
+
+priv const RX: u32 = 0x6003f000u32
+priv const TX: u32 = 0x6003f060u32
+priv const RX_IDLE: u32 = 1u32 << 24u32
+priv const TX_IDLE: u32 = 1u32 << 23u32
+priv const SRC: u32 = 0x3fc88000u32
+priv const DST: u32 = SRC + 4092u32
+priv const DESC: u32 = 0x3fd00000u32 - 24u32
+
+@derive(Copy, Eq)
+priv enum SpiDmaMode {
+    Good, NoDone, NoRx, NoTx, DmaError, SpiError, Late, Owned, Short,
+    Stalled, StopStuck, UpdateStuck, UsrStuck, BadRoute, EarlyError
+}
+
+@derive(Copy)
+priv struct SpiDmaBus {
+    mode: SpiDmaMode,
+    size: u32,
+    fault: u32 = 0,
+    gates: [u32; 4] = [0x400040u32, 64u32, 0u32, 0u32],
+    spi: [u32; 59] = [0u32; 59],
+    rx: [u32; 19] = [0u32; 19],
+    tx: [u32; 19] = [0u32; 19],
+    words: [u32; 6] = [0u32; 6],
+    reads: i32 = 0,
+    writes: i32 = 0,
+    starts: i32 = 0,
+    stops: i32 = 0,
+    resets: i32 = 0,
+    pulses: i32 = 0,
+    updates: i32 = 0,
+    commands: i32 = 0,
+    polls: i32 = 0,
+    pio: i32 = 0,
+}
+
+priv fn SpiDmaBus.new(mode: SpiDmaMode, size: u32) -> SpiDmaBus {
+    let hw = SpiDmaBus { mode, size }
+    hw.spi[CLK_GATE] = 3u32
+    hw.spi[USER] = 0x180000c1u32
+    hw.spi[CONF] = 3u32 // Read-only FIFO status.
+    hw.spi[RAW] = 0x61003u32
+    hw.rx[8] = RX_IDLE
+    hw.tx[8] = TX_IDLE
+    hw.rx[18] = 63u32
+    hw.tx[18] = 63u32
+    hw.rx[2] = 0x3ffu32
+    hw.tx[2] = 0xffu32
+    hw
+}
+
+priv fn SpiDmaBus.finish(mut hw: SpiDmaBus) {
+    if hw.mode == .UsrStuck { return }
+    hw.spi[0] = 0u32
+    if hw.mode is .Stalled | .StopStuck { return }
+    hw.spi[RAW] = if hw.mode == .NoDone { 0u32 } else { DONE }
+    if hw.mode == .SpiError { hw.spi[RAW] |= hw.fault }
+    hw.rx[2] = if hw.mode == .NoRx { 0u32 } else { 2u32 }
+    hw.tx[2] = if hw.mode == .NoTx { 0u32 } else { 8u32 }
+    if hw.mode == .DmaError { hw.tx[2] |= 4u32 }
+    hw.rx[8] |= RX_IDLE
+    hw.tx[8] |= TX_IDLE
+    if hw.mode != .Owned { hw.words[0] &= 0x7fffffffu32 }
+    let received = if hw.mode == .Short { hw.size - 4u32 } else { hw.size }
+    hw.words[3] = 0x40000000u32 | hw.size | (received << 12u32)
+}
+
+priv fn SpiDmaBus.read_word(mut hw: SpiDmaBus, a: u32) -> u32 {
+    hw.reads += 1
+    assert (a & 3u32) == 0 && hw.reads < 256
+    if a >= CLK0 && a <= RST1 { return hw.gates[(a - CLK0) / 4u32] }
+    if a >= SPI && a <= SPI + 0xe8u32 {
+        assert (hw.gates[0] & 0x400040u32) == 0x400040u32 && (hw.gates[2] & 0x400040u32) == 0
+        if a == SPI && hw.commands != 0 && hw.stops == 0 {
+            hw.polls += 1
+            if hw.polls == 2 { hw.finish() }
+        }
+        return hw.spi[(a - SPI) / 4u32]
+    }
+    assert (hw.gates[1] & 64u32) != 0 && (hw.gates[3] & 64u32) == 0
+    if a >= DESC && a < DESC + 24u32 {
+        if hw.mode == .Late && hw.commands != 0 { hw.spi[RAW] |= 1u32 }
+        return hw.words[(a - DESC) / 4u32]
+    }
+    if a >= RX && a <= RX + 0x48u32 { return hw.rx[(a - RX) / 4u32] }
+    assert a >= TX && a <= TX + 0x48u32
+    hw.tx[(a - TX) / 4u32]
+}
+
+// After DMA cleanup, the next PIO frame must perform UPDATE, reset the
+// FIFOs, then issue USR with the newly staged word.
+priv fn SpiDmaBus.pio_command(mut hw: SpiDmaBus, v: u32) {
+    assert hw.spi[DLEN] == 31 && hw.spi[CONF] == 3 && hw.spi[RAW] == 0
+    if v == USR {
+        assert hw.pio == 3 && hw.spi[W0] == 0x12345678u32
+        hw.spi[W0] = 0x87654321u32
+        hw.spi[RAW] = DONE
+    } else {
+        assert v == UPDATE && hw.pio == 1
+    }
+    hw.pio += 1
+}
+
+priv fn SpiDmaBus.write_spi(mut hw: SpiDmaBus, index: u32, v: u32) {
+    if index == CLEAR {
+        hw.spi[RAW] &= ~v
+        return
+    }
+    if index == CONF {
+        if hw.pio != 0 {
+            assert v == 0xe0000000u32 && hw.pio == 2
+            hw.pio += 1
+            return
+        }
+        assert v == 0 || v == ENABLE || v == 0xf8000000u32
+        if v == 0xf8000000u32 {
+            assert hw.starts == 2
+            hw.pulses += 1
+        }
+        hw.spi[CONF] = (v & ENABLE) | 3u32
+        return
+    }
+    if index == 0 {
+        if hw.pio != 0 {
+            hw.pio_command(v)
+            return
+        }
+        assert hw.spi[DLEN] == 8u32 * hw.size - 1u32 && hw.spi[CONF] == (ENABLE | 3u32)
+        assert hw.spi[RAW] == 0 && hw.pulses == 1 && hw.spi[0] == 0
+        if v == UPDATE {
+            assert hw.updates == 0
+            hw.updates += 1
+            if hw.mode == .EarlyError { hw.rx[2] |= 8u32 }
+            if hw.mode != .UpdateStuck { return }
+        } else {
+            assert v == USR && hw.updates != 0 && hw.commands == 0
+            hw.commands += 1
+        }
+    } else {
+        assert index == DLEN || index == W0
+    }
+    hw.spi[index] = v
+}
+
+priv fn SpiDmaBus.start(mut hw: SpiDmaBus, rx: bool) {
+    // SPI arms RX before TX. Clear stale events before either start.
+    assert hw.starts == (if rx { 0 } else { 1 })
+    hw.starts += 1
+    assert hw.resets == 2 && hw.rx[0] == 0 && hw.tx[0] == 12
+    assert (hw.rx[1] & hw.tx[1] & 4096u32) != 0
+    assert hw.rx[18] == 0 && hw.tx[18] == 0 && hw.rx[2] == 0 && hw.tx[2] == 0
+    assert hw.words[0] == (0xc0000000u32 | (hw.size << 12u32) | hw.size)
+    assert hw.words[3] == (0x80000000u32 | hw.size)
+}
+
+priv fn SpiDmaBus.write_word(mut hw: SpiDmaBus, a: u32, v: u32) {
+    hw.writes += 1
+    assert (a & 3u32) == 0 && hw.writes < 128
+    if a >= SPI && a <= SPI + 0xe8u32 {
+        hw.write_spi((a - SPI) / 4u32, v)
+        return
+    }
+    if a >= DESC && a < DESC + 24u32 {
+        assert hw.starts == 0
+        // Publish the owner only after the address and end of chain.
+        if a == DESC { assert hw.words[1] == SRC && hw.words[2] == 0 }
+        if a == DESC + 12u32 { assert hw.words[4] == DST && hw.words[5] == 0 }
+        hw.words[(a - DESC) / 4u32] = v
+        return
+    }
+    let rx = a < TX
+    let base = if rx { RX } else { TX }
+    let regs = if rx { hw.rx } else { hw.tx }
+    let idle = if rx { RX_IDLE } else { TX_IDLE }
+    assert a >= base && a <= base + 0x48u32
+    let offset = a - base
+    if offset == 0x14 {
+        regs[2] &= ~v
+    } else if offset == 0x20 {
+        let address = if rx { DESC + 12u32 } else { DESC }
+        assert (v & 0xfffffu32) == (address & 0xfffffu32)
+        if (v & (idle >> 2u32)) != 0 {
+            hw.start(rx)
+            regs[8] = v & 0xfffffu32
+        } else if (v & (idle >> 3u32)) != 0 {
+            hw.stops += 1
+            if hw.mode != .StopStuck { regs[8] |= idle }
+        } else {
+            regs[8] = idle | v
+        }
+    } else {
+        assert offset == 0 || offset == 4 || offset == 0x48
+        if offset == 0 && (v & 1u32) != 0 { hw.resets += 1 }
+        if offset == 0x48 && hw.mode == .BadRoute && !rx && v == 0 { return }
+        regs[offset / 4u32] = v
+    }
+    if rx { hw.rx = regs } else { hw.tx = regs }
+}
+
+priv layer SpiDmaFake(bus: view std.cell.Cell<SpiDmaBus>): Mmio {
+    fn load(address: u32) -> u32 {
+        let hw = bus.get()
+        let value = hw.read_word(address)
+        bus.set(hw)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let hw = bus.get()
+        hw.write_word(address, value)
+        bus.set(hw)
+    }
+}
+
+priv fn check_spi_dma(initial: SpiDmaBus, expected: i32) {
+    let bus = std.cell.Cell.new(initial)
+    provide { SpiDmaFake(bus) } {
+        assert spi_dma_transfer(SRC, DST, initial.size, DESC, 3) == expected
+    }
+    let hw = bus.get()
+    if expected == -3 {
+        assert hw.writes == 0
+        return
+    }
+    if hw.mode == .BadRoute {
+        assert hw.starts == 0 && hw.commands == 0 && hw.words[0] == 0 && hw.words[3] == 0
+    } else {
+        assert hw.starts == 2
+        assert hw.stops == (if expected == 0 { 0 } else { 2 })
+        assert hw.commands == (if hw.mode is .UpdateStuck | .EarlyError { 0 } else { 1 })
+    }
+    if hw.mode == .Stalled {
+        assert (hw.words[0] & hw.words[3] & 0x80000000u32) != 0
+        assert hw.polls == 3
+    }
+    if hw.mode == .Owned { assert (hw.words[0] & 0x80000000u32) != 0 }
+    if expected == -5 {
+        assert hw.spi[CONF] == (ENABLE | 3u32)
+        return
+    }
+    assert hw.rx[18] == 63 && hw.tx[18] == 63
+    assert hw.spi[CONF] == 3 && hw.spi[DLEN] == 0
+    provide { SpiDmaFake(bus) } {
+        assert spi_exchange(1) == -5
+        assert spi_result(0) == 0
+        bus.set(SpiDmaBus { pio: 1, ..bus.get() })
+        assert spi_prepare(4) == 0
+        assert spi_stage(0, 0x12345678u32) == 0
+        assert spi_exchange(1) == 0
+        assert spi_result(0) == 0x87654321u32
+    }
+    assert bus.get().pio == 4
+}
+
+test "SPI DMA rejects invalid intervals and polling budgets before MMIO" {
+    let bus = std.cell.Cell.new(SpiDmaBus.new(.Good, 4u32))
+    provide { SpiDmaFake(bus) } {
+        assert spi_dma_transfer(SRC, DST, 4u32, DESC, 0) == -1
+        assert spi_dma_transfer(SRC, DST, 4u32, DESC, 65536) == -1
+        assert spi_dma_transfer(SRC, DST, 6u32, DESC, 1) == -1
+        assert spi_dma_transfer(SRC, DST, 4096u32, DESC, 1) == -1
+        assert spi_dma_transfer(SRC, SRC + 4u32, 8u32, DESC, 1) == -1
+        assert spi_dma_transfer(SRC, DST, 8u32, DST, 1) == -1
+        assert spi_dma_transfer(SRC, DST, 8u32, SRC + 4u32, 1) == -1
+        assert spi_dma_transfer(0xfffffffcu32, DST, 8u32, DESC, 1) == -1
+        assert spi_dma_transfer(SRC, DST, 8u32, DESC + 4u32, 1) == -1
+    }
+    assert bus.get().reads == 0 && bus.get().writes == 0
+}
+
+test "SPI DMA refuses unavailable clocks, invalid modes and busy resources without writes" {
+    let ready = SpiDmaBus.new(.Good, 4u32)
+    let bad_gates = [64u32, 0u32, 0x400000u32, 64u32]
+    for i in 0..4 {
+        let hw = ready
+        hw.gates[i] = bad_gates[i]
+        check_spi_dma(hw, -3)
+    }
+    for change in [
+        (CLK_GATE, 0u32), (USER, 0u32), (SLAVE, 1u32 << 26u32),
+        (CONF, ENABLE), (INT_ENA, 1u32), (0u32, USR)
+    ] {
+        let hw = ready
+        hw.spi[change.0] = change.1
+        check_spi_dma(hw, -3)
+    }
+    let tx_route = ready
+    tx_route.tx[18] = 2u32
+    check_spi_dma(tx_route, -3)
+    let rx_route = ready
+    rx_route.rx[18] = 0u32
+    check_spi_dma(rx_route, -3)
+    let busy = ready
+    busy.tx[8] = 0u32
+    check_spi_dma(busy, -3)
+    let interrupt = ready
+    interrupt.rx[4] = 1u32
+    check_spi_dma(interrupt, -3)
+    let owned = ready
+    owned.words[3] = 0x80000000u32
+    check_spi_dma(owned, -3)
+}
+
+test "SPI DMA requires TRANS_DONE and both EOF events before returning to PIO" {
+    check_spi_dma(SpiDmaBus.new(.Good, 4u32), 0)
+    check_spi_dma(SpiDmaBus.new(.Good, 4092u32), 0)
+    check_spi_dma(SpiDmaBus.new(.NoDone, 8u32), -2)
+    check_spi_dma(SpiDmaBus.new(.NoRx, 8u32), -2)
+    check_spi_dma(SpiDmaBus.new(.NoTx, 8u32), -2)
+    check_spi_dma(SpiDmaBus.new(.Stalled, 8u32), -2)
+}
+
+test "SPI DMA retains configuration when STOP, UPDATE or USR cannot complete" {
+    check_spi_dma(SpiDmaBus.new(.StopStuck, 8u32), -5)
+    check_spi_dma(SpiDmaBus.new(.UpdateStuck, 8u32), -5)
+    check_spi_dma(SpiDmaBus.new(.UsrStuck, 8u32), -5)
+}
+
+test "SPI DMA detects routing, descriptor, early and late errors and restores PIO" {
+    check_spi_dma(SpiDmaBus.new(.DmaError, 8u32), -4)
+    check_spi_dma(SpiDmaBus.new(.BadRoute, 8u32), -4)
+    check_spi_dma(SpiDmaBus.new(.EarlyError, 8u32), -4)
+    check_spi_dma(SpiDmaBus.new(.Short, 8u32), -4)
+    check_spi_dma(SpiDmaBus.new(.Owned, 8u32), -4)
+    check_spi_dma(SpiDmaBus.new(.Late, 8u32), -4)
+    let fault = SpiDmaBus.new(.SpiError, 8u32)
+    for mask in [1u32, 2u32, 0x20000u32, 0x40000u32] {
+        check_spi_dma(SpiDmaBus { fault: mask, ..fault }, -4)
+    }
+}

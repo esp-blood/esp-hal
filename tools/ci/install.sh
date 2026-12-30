@@ -4,8 +4,10 @@ set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cache=${ESP_BLOOD_CACHE:?set ESP_BLOOD_CACHE to a new absolute directory}
-[[ $(uname -sm) == "Darwin arm64" && $cache == /* ]]
-python_bin=$(python3.12 -c 'import os, sys; print(os.path.realpath(sys.executable))')
+if ! [[ $(uname -sm) == "Darwin arm64" && $cache == /* ]]; then
+    echo "Use Apple Silicon macOS and an absolute ESP_BLOOD_CACHE path" >&2
+    exit 1
+fi
 mkdir "$cache"
 if git -C "$cache" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     rmdir "$cache"
@@ -35,12 +37,4 @@ fetch https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-2025
 tar -xf qemu.tar.xz -C standalone
 standalone/qemu/bin/qemu-system-xtensa -machine help | grep esp32s3
 
-# esptool 5.7.0 ships as a source distribution on PyPI.
-fetch https://files.pythonhosted.org/packages/5d/73/0b88aaf4e40cd8a18294ac79fe7cbc8730c027f2567dd324d954a814df38/esptool-5.7.0.tar.gz \
-    esptool-5.7.0.tar.gz cc5e66bfa7e0e01ac814c12618abf56e2d793d92827820f65755c6c128034da5
-"$python_bin" -m venv standalone/esptool
-pip=("$cache/standalone/esptool/bin/python" -m pip --isolated --no-cache-dir)
-"${pip[@]}" install --only-binary=:all: --require-hashes -r "$root/tools/ci/esptool-macos-arm64.txt"
-"${pip[@]}" install --no-index --no-build-isolation --no-deps ./esptool-5.7.0.tar.gz
-"${pip[@]}" check
 "$root/tools/bootstrap-compiler.sh"

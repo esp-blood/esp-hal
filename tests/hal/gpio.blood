@@ -1,0 +1,44 @@
+namespace esp32s3_hal
+
+// Independent register oracle from ESP-IDF v6.0.2 components/soc/esp32s3/
+// register/soc/{reg_base,gpio_reg}.h.
+priv fn check_pin(pin: i32, valid: bool) {
+    provide { ScriptedMmio([]) } {
+        for bad in [std.i32.MIN, -1, 2, std.i32.MAX] {
+            assert write(pin, bad) == -1
+        }
+    }
+    for level in 0i32..=1i32 {
+        if !valid {
+            provide { ScriptedMmio([]) } {
+                assert read(pin) == -1
+                assert write(pin, level) == -1
+            }
+            continue
+        }
+        let bit = 1u32 << (pin.to_u32() & 31u32)
+        let input = if pin < 32 { 0x6000403cu32 } else { 0x60004040u32 }
+        let sample = if level == 1 { bit } else { ~bit }
+        provide { ScriptedMmio([rd(input, sample)]) } {
+            assert read(pin) == level
+        }
+
+        let set = if pin < 32 { 0x60004008u32 } else { 0x60004014u32 }
+        let clear = if pin < 32 { 0x6000400cu32 } else { 0x60004018u32 }
+        let output = if level == 1 { set } else { clear }
+        provide { ScriptedMmio([wr(output, bit)]) } {
+            assert write(pin, level) == 0
+        }
+    }
+}
+
+test "GPIO reads the selected input and writes one output bit on both banks" {
+    // IDF v6.0.2 soc_caps.h and docs/en/api-reference/peripherals/gpio/esp32s3.inc.
+    // Exclude absent pads 22..25 and all potential memory pads 26..37.
+    for pin in 0i32..64i32 {
+        check_pin(pin, pin <= 21 || (pin >= 38 && pin <= 48))
+    }
+    for pin in [-1i32, std.i32.MIN, std.i32.MAX] {
+        check_pin(pin, false)
+    }
+}

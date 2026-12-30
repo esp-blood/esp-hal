@@ -46,8 +46,8 @@ controller's recovery instructions before another operation.
 
 ## Build and check
 
-Use the [pinned compiler setup](build.md) on Apple Silicon macOS. The host
-tests use Blood 0.0.27, Python 3 and a C compiler. Both target profiles use
+Use the [host setup](build.md#select-esp-tools) on Apple Silicon macOS.
+Blood 0.0.27 runs the host tests and tools. Both target profiles use
 the experimental Blood 0.0.25 fork, Espressif Clang 20.1.1 and Xtensa GCC
 15.2.0. Follow the [standalone setup](standalone.md#prepare-the-tools)
 to install the target compiler and put Xtensa binaries on `PATH`.
@@ -74,10 +74,15 @@ required by the library.
 
 ## What the checks establish
 
-- [Host suites](../tests/hal) run against ordinary exports and the native
-  entry declarations with simulated memory services. Each profile runs
-  ten Blood unit tests and nineteen C harnesses. The host runtime still
-  provides trap diagnostics for these checks.
+- Each of the 19 [peripheral suites](../tests/hal) runs once with a mock
+  `Mmio` layer. `esp stage` copies the driver sources into a temporary
+  Blood package, removes export annotations and makes the memory service
+  replaceable. The tests check register addresses, access order and
+  fault handling.
+- Separately, the host builds the ordinary and native ABI archives and
+  runs their built-in tests. For each profile the linker retains all
+  76 entries. A [Blood caller](../tests/hal/host) exercises GPIO and
+  timer callbacks through the C ABI and checks trap status.
 - The [target checks](../tests/check-hal.sh) force all 76 exports into the
   link, check the memory routines and compare dependency requirements.
   The standard relocatable object with unused sections and symbol records

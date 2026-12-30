@@ -1,0 +1,274 @@
+namespace esp32s3_hal
+
+// Independent bus model. ESP32-S3 TRM v1.8 §§3.4–3.6, 3.8 and IDF v6.0.2
+// components/soc/esp32s3/register/soc/{reg_base,gdma_reg,system_reg}.h.
+priv const CLOCK: u32 = 0x600c001cu32
+priv const RESET: u32 = 0x600c0024u32
+priv const GATE: u32 = 64u32
+priv const RX: u32 = 0x6003f000u32
+priv const TX: u32 = 0x6003f060u32
+priv const RX_IDLE: u32 = 1u32 << 24u32
+priv const TX_IDLE: u32 = 1u32 << 23u32
+priv const SRC: u32 = 0x3fc88000u32
+priv const DST: u32 = SRC + 4092u32
+priv const HIGH: u32 = 0x3fd00000u32
+priv const DESC: u32 = HIGH - 24u32
+
+@derive(Copy, Eq)
+priv enum DmaMode {
+    Good, ClockOff, HeldReset, Stall, Stuck, Fault, Short, Owned, Late, NoRx, NoTx
+}
+
+@derive(Copy)
+priv struct DmaBus {
+    mode: DmaMode,
+    size: u32,
+    clock: u32 = GATE,
+    reset: u32 = 0,
+    rx: [u32; 19] = [0u32; 19],
+    tx: [u32; 19] = [0u32; 19],
+    words: [u32; 6] = [0u32; 6],
+    rx_fault: u32 = 0,
+    tx_fault: u32 = 0,
+    reads: i32 = 0,
+    writes: i32 = 0,
+    polls: i32 = 0,
+    starts: i32 = 0,
+    stops: i32 = 0,
+    resets: i32 = 0,
+    source: [u32; 1023] = [0u32; 1023],
+    dest: [u32; 1023] = [0u32; 1023],
+}
+
+priv fn DmaBus.new(mode: DmaMode, size: u32) -> DmaBus {
+    let hw = DmaBus { mode, size }
+    hw.rx[8] = RX_IDLE
+    hw.tx[8] = TX_IDLE
+    // Stale success and error flags must be cleared before either link starts.
+    hw.rx[2] = 0x3ffu32
+    hw.tx[2] = 0xffu32
+    for i in 0..1023 { hw.source[i] = 0x12340000u32 + i.to_u32() }
+    hw
+}
+
+priv fn DmaBus.complete(mut hw: DmaBus) {
+    if hw.mode == .Fault {
+        hw.rx[2] = hw.rx_fault | 2u32
+        hw.tx[2] = hw.tx_fault | 8u32
+        return
+    }
+    if hw.mode is .Stall | .Stuck { return }
+    hw.rx[2] = if hw.mode == .NoRx { 0u32 } else { 0x23u32 }
+    hw.tx[2] = if hw.mode == .NoTx { 0u32 } else { 0xbu32 }
+    hw.rx[8] |= RX_IDLE
+    hw.tx[8] |= TX_IDLE
+
+    // Only the simulated engine can access the payloads. Use the published
+    // TX count, then simulate hardware writeback to both descriptors.
+    let length = (hw.words[0] >> 12u32) & 0xfffu32
+    for i in 0..(length / 4u32) { hw.dest[i] = hw.source[i] }
+    if hw.mode != .Owned { hw.words[0] &= 0x7fffffffu32 }
+    let received = if hw.mode == .Short { length - 4u32 } else { length }
+    hw.words[3] = 0x40000000u32 | hw.size | (received << 12u32)
+}
+
+priv fn DmaBus.read_word(mut hw: DmaBus, a: u32) -> u32 {
+    hw.reads += 1
+    assert hw.reads < 1000 && (a & 3u32) == 0
+    if a == CLOCK { return hw.clock }
+    if a == RESET { return hw.reset }
+    assert (hw.clock & GATE) != 0 && (hw.reset & GATE) == 0
+    if a >= DESC && a < HIGH { return hw.words[(a - DESC) / 4u32] }
+    if a == RX + 8u32 && hw.starts == 2 && hw.stops == 0 {
+        hw.polls += 1
+        if hw.polls == 2 { hw.complete() }
+        if hw.mode == .Late && hw.polls == 3 { hw.rx[2] |= 8u32 }
+    }
+    if a >= RX && a <= RX + 0x48u32 { return hw.rx[(a - RX) / 4u32] }
+    assert a >= TX && a <= TX + 0x48u32
+    hw.tx[(a - TX) / 4u32]
+}
+
+priv fn DmaBus.start(mut hw: DmaBus, rx: bool) {
+    // TRM §3.6.4. Memory copies start TX first, then RX.
+    assert hw.starts == (if rx { 1 } else { 0 })
+    hw.starts += 1
+    assert hw.resets == 2 && hw.rx[0] == 16 && hw.tx[0] == 12
+    assert (hw.rx[1] & hw.tx[1] & 4096u32) != 0
+    assert hw.rx[18] == 9 && hw.tx[18] == 9
+    assert hw.rx[2] == 0 && hw.tx[2] == 0
+    assert hw.words[0] == (0xc0000000u32 | (hw.size << 12u32) | hw.size)
+    assert hw.words[1] == SRC && hw.words[2] == 0
+    assert hw.words[3] == (0x80000000u32 | hw.size)
+    assert hw.words[4] == DST && hw.words[5] == 0
+}
+
+priv fn DmaBus.write_word(mut hw: DmaBus, a: u32, v: u32) {
+    hw.writes += 1
+    assert (a & 3u32) == 0
+    if a == CLOCK {
+        if hw.mode != .ClockOff { hw.clock = v }
+        return
+    }
+    if a == RESET {
+        assert (hw.clock & GATE) != 0 && (v & GATE) == 0
+        if hw.mode != .HeldReset { hw.reset = v }
+        return
+    }
+    assert (hw.clock & GATE) != 0 && (hw.reset & GATE) == 0
+    if a >= DESC && a < HIGH {
+        assert hw.starts == 0
+        hw.words[(a - DESC) / 4u32] = v
+        return
+    }
+
+    let rx = a < TX
+    let base = if rx { RX } else { TX }
+    let regs = if rx { hw.rx } else { hw.tx }
+    let idle = if rx { RX_IDLE } else { TX_IDLE }
+    assert a >= base && a <= base + 0x48u32
+    let offset = a - base
+    if offset == 0x14 {
+        regs[2] &= ~v
+    } else if offset == 0x20 {
+        let address = if rx { DESC + 12u32 } else { DESC }
+        assert (v & 0xfffffu32) == (address & 0xfffffu32)
+        if (v & (idle >> 2u32)) != 0 {
+            hw.start(rx)
+            regs[8] = v & 0xfffffu32
+        } else if (v & (idle >> 3u32)) != 0 {
+            hw.stops += 1
+            if hw.mode != .Stuck { regs[8] |= idle }
+        } else {
+            regs[8] = idle | v
+        }
+    } else {
+        assert offset == 0 || offset == 4 || offset == 0x48
+        if offset == 0 && (v & 1u32) != 0 { hw.resets += 1 }
+        regs[offset / 4u32] = v
+    }
+    if rx { hw.rx = regs } else { hw.tx = regs }
+}
+
+priv layer DmaFake(bus: view std.cell.Cell<DmaBus>): Mmio {
+    fn load(address: u32) -> u32 {
+        let hw = bus.get()
+        let value = hw.read_word(address)
+        bus.set(hw)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let hw = bus.get()
+        hw.write_word(address, value)
+        bus.set(hw)
+    }
+}
+
+priv fn check_copy(initial: DmaBus, expected: i32) {
+    let bus = std.cell.Cell.new(initial)
+    provide { DmaFake(bus) } {
+        assert dma_copy(SRC, DST, initial.size, DESC, 3) == expected
+    }
+    let hw = bus.get()
+    if expected == -3 {
+        assert hw.writes == 0
+        return
+    }
+    assert hw.starts == 2
+    if expected == 0 {
+        assert hw.stops == 0
+        let count = hw.size / 4u32
+        for i in 0..count { assert hw.dest[i] == hw.source[i] }
+        if hw.size < 4092 { assert hw.dest[count] == 0 }
+    } else {
+        assert hw.stops == 2
+        if expected != -5 { assert hw.resets == 4 }
+    }
+    if hw.mode == .Stall { assert hw.polls == 3 }
+    if expected != -5 { assert hw.rx[18] == 63 && hw.tx[18] == 63 }
+}
+
+test "GDMA enable preserves shared bits and checks clock and reset readback" {
+    for mode in [DmaMode.Good, DmaMode.ClockOff, DmaMode.HeldReset] {
+        let initial = DmaBus.new(mode, 4u32)
+        initial.clock = 0x80000001u32
+        initial.reset = 0x80000041u32
+        let bus = std.cell.Cell.new(initial)
+        provide { DmaFake(bus) } {
+            assert dma_enable() == (if mode == .Good { 0 } else { -3 })
+        }
+        let hw = bus.get()
+        assert hw.clock == (if mode == .ClockOff { 0x80000001u32 } else { 0x80000041u32 })
+        assert hw.reset == (if mode == .Good { 0x80000001u32 } else { 0x80000041u32 })
+    }
+}
+
+test "GDMA rejects invalid budgets, sizes, overlap and bounds without MMIO" {
+    let bus = std.cell.Cell.new(DmaBus.new(.Good, 4u32))
+    provide { DmaFake(bus) } {
+        for polls in [-1i32, 0, 65536] {
+            assert dma_copy(SRC, DST, 4u32, DESC, polls) == -1
+        }
+        for size in [0u32, 4096u32, 0xffffffffu32, 6u32] {
+            assert dma_copy(SRC, DST, size, DESC, 1) == -1
+        }
+        assert dma_copy(SRC, DST, 4u32, SRC, 1) == -1
+        assert dma_copy(SRC, DST, 4u32, DST - 20u32, 1) == -1
+        assert dma_copy(SRC, SRC + 4u32, 8u32, DESC, 1) == -1
+        assert dma_copy(DST, DST - 4u32, 8u32, DESC, 1) == -1
+        for bad in [0u32, SRC - 4u32, SRC + 1u32, HIGH - 4u32, 0xfffffffcu32] {
+            assert dma_copy(bad, DST, 8u32, DESC, 1) == -1
+            assert dma_copy(SRC, bad, 8u32, DESC, 1) == -1
+            assert dma_copy(SRC, DST, 8u32, bad, 1) == -1
+        }
+    }
+    assert bus.get().reads == 0 && bus.get().writes == 0
+}
+
+test "GDMA preflight leaves unavailable clocks, channels and descriptors untouched" {
+    let ready = DmaBus.new(.Good, 4u32)
+    check_copy(DmaBus { clock: 0, ..ready }, -3)
+    check_copy(DmaBus { reset: GATE, ..ready }, -3)
+    for link in [0u32, RX_IDLE | (1u32 << 22u32)] {
+        let hw = ready
+        hw.rx[8] = link
+        check_copy(hw, -3)
+    }
+    for link in [0u32, TX_IDLE | (1u32 << 20u32)] {
+        let hw = ready
+        hw.tx[8] = link
+        check_copy(hw, -3)
+    }
+    let rx_interrupt = ready
+    rx_interrupt.rx[4] = 1u32
+    check_copy(rx_interrupt, -3)
+    let tx_interrupt = ready
+    tx_interrupt.tx[4] = 1u32
+    check_copy(tx_interrupt, -3)
+    for index in [0u32, 3] {
+        let hw = ready
+        hw.words[index] = 0x80000000u32
+        check_copy(hw, -3)
+    }
+}
+
+test "GDMA copies one word or a full descriptor and waits for both EOF events" {
+    check_copy(DmaBus.new(.Good, 4u32), 0)
+    check_copy(DmaBus.new(.Good, 4092u32), 0)
+    check_copy(DmaBus.new(.Stall, 8u32), -2)
+    check_copy(DmaBus.new(.Stuck, 8u32), -5)
+    check_copy(DmaBus.new(.NoRx, 8u32), -2)
+    check_copy(DmaBus.new(.NoTx, 8u32), -2)
+}
+
+test "GDMA checks ownership, length and faults even after apparent success" {
+    check_copy(DmaBus.new(.Short, 8u32), -4)
+    check_copy(DmaBus.new(.Owned, 8u32), -4)
+    check_copy(DmaBus.new(.Late, 8u32), -4)
+    let fault = DmaBus.new(.Fault, 8u32)
+    for bit in 0..10 {
+        let mask = 1u32 << bit.to_u32()
+        if (mask & 0x3dcu32) != 0 { check_copy(DmaBus { rx_fault: mask, ..fault }, -4) }
+        if (mask & 0xf4u32) != 0 { check_copy(DmaBus { tx_fault: mask, ..fault }, -4) }
+    }
+}

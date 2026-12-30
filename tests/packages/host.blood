@@ -1,0 +1,42 @@
+namespace packages
+
+// The linker cannot diagnose a signedness change between the two packages.
+priv fn drift(header: str) -> str fails { Failure } {
+    let original = "esp32s3_uart_write(int32_t"
+    if !header.contains(original) {
+        fail Failure { message: "missing signed esp32s3_uart_write declaration" }
+    }
+    std.text.replace(header, original, "esp32s3_uart_write(uint32_t")
+}
+
+priv fn console_abi(esp: str, sdk: str, work: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    run(["$sdk/tools/build-library.sh", "host", "esp32s3_hal", "$sdk/esp-hal/esp32s3", "$work/hal"])?
+    let header = "$work/hal/esp32s3_hal.h"
+    run([esp.clone(), "abi", "imports", "$sdk/esp-println", header.clone()])?
+    let wrong = "$work/wrong.h"
+    std.sys.write_text(wrong, drift(std.sys.Fs.read_text(header)?)?)?
+    let cmd = std.sys.argv_command([esp.clone(), "abi", "imports", "$sdk/esp-println", wrong])
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status == (std.sys.Exit.Code { code: 0 }) || !output.stderr.contains("esp32s3_uart_write") {
+        fail Failure { message: "expected console/HAL signedness rejection, got ${output.status}\n${output.stderr}" }
+    }
+}
+
+priv fn host(esp: str, sdk: str, work: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let blood = std.sys.Env.var("BLOOD") ?? "blood"
+    for service in SERVICES {
+        // Check and build the original package, including its own unit tests.
+        let stem = std.text.replace(service, "-", "_")
+        run(["$sdk/tools/build-library.sh", "host", stem, "$sdk/$service", "$work/$service"])?
+        // Rebind only the external services for the host simulation.
+        let stage = "$work/$service-host"
+        run([esp.clone(), "stage", "$sdk/$service", stage.clone(), "--tests", "$sdk/tests/$service/host.blood"])?
+        let report = execute([blood.clone(), "test", "--db", "$work/$service-db", "--no-color"], stage)?
+        std.sys.Stdio.write_out("$service: $report")?
+    }
+    console_abi(esp, sdk, work)?
+}

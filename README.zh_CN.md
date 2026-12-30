@@ -18,9 +18,13 @@ ESP32-S3 的 ROM 将程序加载到片内 RAM，运行时初始化 CPU0 并调�
 
 ## 在 QEMU 中启动串口程序
 
-在搭载 Apple 芯片的 Mac 上准备好 Bash、Xcode 命令行工具、Homebrew 和 Python 3.12，进入仓库根目录。
-[安装脚本](tools/ci/install.sh)会下载并校验工具链，然后构建 Xtensa 编译器。
-请预留数 GB 空间，选择Git 仓库外尚不存在的缓存目录。此步骤只需执行一次。
+在搭载 Apple 芯片的 Mac 上准备好 Bash、Xcode 命令行工具和 Homebrew，然后进入仓库根目录。
+请将来源可信、没有本地改动的 [esp-tools](https://github.com/esp-blood/esp-tools) 仓库放在
+`../esp-tools`，使用 [tools.rev](tools.rev) 指定的提交。下方命令会先核对版本，再调用其中的 `esp`。
+
+首次安装请在 Git 仓库外选择尚不存在的缓存目录，预留数 GB 空间。
+[安装脚本](tools/ci/install.sh)会下载并校验主机版 Blood 0.0.27 和乐鑫工具链，
+然后从指定版本的 Blood 0.0.25 派生仓库构建 Xtensa 编译器。以下命令只需执行一次。
 
 ```bash
 brew install pixman libgcrypt sdl2-compat glib gettext
@@ -32,12 +36,17 @@ bash tools/ci/install.sh
 如需在新终端复用缓存，将 `ESP_BLOOD_CACHE` 设为之前的路径，再执行下面这段命令。
 
 ```bash
+set -eo pipefail
+test -x ../esp-tools/bin/esp
+test "$(git -C ../esp-tools rev-parse HEAD)" = "$(cat tools.rev)"
+export ESP="$PWD/../esp-tools/bin/esp"
+export BLOOD="$ESP_BLOOD_CACHE/blood-host/blood"
 tools="$ESP_BLOOD_CACHE/standalone"
-export PATH="$tools/xtensa-esp-elf/bin:$tools/qemu/bin:$tools/esptool/bin:$PATH"
+export PATH="$PWD/../esp-tools/bin:$tools/xtensa-esp-elf/bin:$tools/qemu/bin:$PATH"
 out=$(mktemp -d)
-python3 tools/build_rt.py esp32s3 hello tests/rt/hello "$out"
-python3 tools/verify_rt.py "$out/image.elf" "$out/image.bin"
-python3 tests/rt/qemu.py "$out/image.elf" "$out/image.bin"
+esp build esp32s3 hello tests/rt/hello "$out"
+esp verify "$out/image.elf" "$out/image.bin"
+esp qemu "$out/image.elf" "$out/image.bin"
 ```
 
 最后一条命令会检查 ROM 是否只从 Flash 启动一次、UART0 是否只输出一行 `ESP-BLOOD S3 OK`，
@@ -62,7 +71,8 @@ pub fn boot() -> i32 needs { Console } {
 ```
 
 修改示例时，请保留完整源码里的服务声明和带类型的 `@c_symbol` 引用。
-如果更改了问候语，请同步调整 [QEMU 测试](tests/rt/qemu.py)预期的串口输出。
+如果更改了问候语，请用 [`esp qemu`](docs/standalone.md#build-and-boot) 的
+`--expect` 参数指定新的串口输出，省略末尾的 CRLF。
 
 ## 查找驱动与服务
 
@@ -80,17 +90,19 @@ pub fn boot() -> i32 needs { Console } {
 
 ## 运行主机测试
 
-上面的安装脚本已包含主机版编译器。如果只做主机测试，可以单独[安装主机版编译器](docs/build.md#prepare-a-clean-cache)。
-请确保 `PATH` 中有 `cc` 和 Python 3.12，然后在仓库根目录执行以下命令。
+在同一个终端中，进入仓库根目录执行以下命令。如果只做主机测试，
+请[安装主机版编译器](docs/build.md#prepare-a-clean-cache)并[配置 esp-tools](docs/build.md#select-esp-tools)，
+可以跳过 Xtensa 编译器和 QEMU。
 
 ```bash
+esp run tools/ci/check
 ./tests/check-sdk.sh host
-python3 tests/check-pac.py --blood
+esp run tests/pac --blood
 ./tests/check-hal.sh host
-python3 tests/check-packages.py host
+esp run tests/packages host
 ```
 
-这些测试覆盖 C 回调 ABI、[寄存器常量](docs/pac.md)、模拟外设和服务行为。
+这些测试会检查回调和[寄存器常量](docs/pac.md)，并用 Blood 模拟外设和服务来检验程序行为。
 完整的检查范围见 [CI 说明](docs/ci.md)，Xtensa 和 QEMU 的测试步骤见[目标端测试指南](docs/standalone.md#run-the-regression-suite)。
 电气特性和时序需要在真机上单独测量。
 

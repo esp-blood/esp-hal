@@ -13,8 +13,14 @@ arena allocation and a cooperative scheduler.
 Use this repository as `ESP_BLOOD_ROOT`. It owns the runtime and chip-level
 API. The [PAC lock](esp-hal/esp32s3/pac.lock) ties the included register
 snapshot to esp-pacs. Regeneration and the optional ESP-IDF component
-adapter have separate repositories. Image tools now accept an explicit
-profile. The default produces an emulator fixture only.
+adapter have separate repositories.
+
+Select [esp-tools](docs/build.md#select-esp-tools) at the revision in
+[tools.rev](tools.rev). Use host Blood 0.0.27 for the tools and mock
+suites. Only Xtensa builds need the pinned compiler fork. Use `esp build`,
+`esp verify` and `esp qemu` for the [console example](README.md#boot-a-console-program-in-qemu).
+The default image profile produces an emulator fixture only. Keep the SDK
+and tools pins together when upgrading or rolling back.
 
 ## Validation and limits
 

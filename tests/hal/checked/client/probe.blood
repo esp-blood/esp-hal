@@ -1,0 +1,11 @@
+namespace checked_client
+
+extern service CheckedHal {
+    fn read(pin: i32) -> i32 = "esp32s3_gpio_read"
+    fn checked(value: i32) -> i32 = "esp32s3_checked_test"
+}
+
+@export("probe")
+pub fn probe(pin: i32) -> i32 needs { CheckedHal } {
+    CheckedHal.checked(CheckedHal.read(pin))
+}

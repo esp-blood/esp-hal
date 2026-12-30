@@ -39,9 +39,16 @@ include the following notices.
 | `xt_instr_macros.h` | Copyright 2020-2022 Espressif Systems (Shanghai) CO LTD | [Apache-2.0](LICENSE-APACHE) |
 
 The SDK assembles its own startup code. [Espressif LLVM](https://github.com/espressif/llvm-project/releases/tag/esp-20.1.1_20250829),
-GNU Xtensa tools, [QEMU](https://github.com/espressif/qemu/releases/tag/esp-develop-9.2.2-20250817)
-and [esptool](https://github.com/espressif/esptool/tree/v5.7.0)
+GNU Xtensa tools and [QEMU](https://github.com/espressif/qemu/releases/tag/esp-develop-9.2.2-20250817)
 are separate installations.
+
+## Historical inputs
+
+[esptool 5.7.0](https://github.com/espressif/esptool/tree/v5.7.0)
+was the previous image packer and a reference for ESP32-S3 package
+checks. The standalone build now uses the Blood image tools in
+[esp-tools](https://github.com/esp-blood/esp-tools) at the revision in
+[tools.rev](tools.rev).
 
 ## Build tools and firmware
 

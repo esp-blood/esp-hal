@@ -1,0 +1,113 @@
+namespace pac_lock
+
+priv const HAL: str = "esp-hal/esp32s3"
+priv const USAGE: str = r#"usage: esp run tests/pac [--source CHECKOUT] [--update COMMIT] [--blood]
+
+Check the ESP32-S3 snapshot against pac.lock.
+  --source CHECKOUT  Compare with a trusted local esp-pacs Git checkout.
+  --update COMMIT    Write both files from this full commit in CHECKOUT.
+  --blood            Test every register constant with the host compiler.
+"#
+
+// Read exact bytes, without replacement objects, network access, or checkout filters.
+priv fn object(source: str, kind: str, spec: str) -> Vec<u8>
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["--no-replace-objects", "-C", source.clone(), "cat-file", kind.clone(), spec.clone()]
+    cmd.env = .Some(["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="])
+    let out = std.sys.run_bytes(cmd, 0)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) || out.truncated {
+        let reason = std.text.from_utf8_lossy(out.stderr).trim()
+        fail Problem { message: "could not read $spec in $source: $reason", status: 1 }
+    }
+    out.stdout
+}
+
+priv fn run(argv: Vec<str>, cwd: str)
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Problem { message: "${cmd.program} failed", status: 1 }
+    }
+}
+
+priv fn snapshot(source: str, revision: str) -> Vec<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
+    if object(source, "-t", revision)? != std.bytes.of_str("commit\n") {
+        fail Problem { message: "expected an esp-pacs commit", status: 1 }
+    }
+    let tmp = std.r#test.TempDir.with_prefix("pac-source")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let root = tmp.path()
+    let package = "$root/esp-pac"
+    std.sys.Fs.make_dir_all(package)?
+    for name in ["package.blood", "generate.blood", "check.blood", "upstream.blood",
+                 "esp32s3.regs", "headers.sha256"] {
+        let blob = object(source, "blob", "$revision:esp-pac/$name")?
+        std.sys.Fs.write("$package/$name", blob)?
+    }
+    let esp = std.sys.Env.var("ESP") ?? "esp"
+    let output = "$root/pac.blood"
+    run([esp, "run", package, output.clone()], root)?
+    std.sys.Fs.read(output)?
+}
+
+priv fn host_test(data: Vec<u8>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Problem } {
+    let suite = assertions(std.text.from_utf8(data)?)?
+    let tmp = std.r#test.TempDir.with_prefix("pac-host")?
+    defer std.r#test.TempDir.close(move tmp)?
+    let source = tmp.join("source")?
+    std.sys.Fs.make_dir_all(source)?
+    for entry in std.sys.Fs.list(HAL)? {
+        let name = entry.name
+        if name.ends_with(".blood") && name != "pac.blood" {
+            std.sys.Fs.write("$source/$name", std.sys.Fs.read("$HAL/$name")?)?
+        }
+    }
+    std.sys.Fs.write("$source/pac.blood", data)?
+    std.sys.write_text("$source/pac_tests.blood", suite)?
+    run(["tools/build-library.sh", "host", "esp32s3_hal", source, tmp.join("out")?], "")?
+}
+
+priv fn check(opts: Options)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Problem } {
+    if opts.help { return std.sys.Stdio.write_out(USAGE)? }
+    let pac = "$HAL/pac.blood"
+    let lock = "$HAL/pac.lock"
+    let update = !opts.update.is_empty()
+    let data = if update { snapshot(opts.source, opts.update)? } else { std.sys.Fs.read(pac)? }
+    let pin = if update {
+        Pin { revision: opts.update.clone(), digest: std.enc.hex_str(std.crypto.sha256(data)) }
+    } else {
+        let current = locked(std.sys.Fs.read(lock)?, data)?
+        if !opts.source.is_empty() && snapshot(opts.source, current.revision)? != data {
+            fail Problem { message: "ESP32-S3 pac.blood differs from the pinned generator output" }
+        }
+        current
+    }
+    if opts.blood { host_test(data)? }
+    if update {
+        std.sys.Fs.write(pac, data)?
+        std.sys.write_text(lock, pin_text(pin))?
+    }
+    std.sys.Stdio.write_out("ESP32-S3 PAC snapshot ${pin.digest} at esp-pacs ${pin.revision}\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        try {
+            check(parse(std.os.args())?)?
+            0
+        } catch {
+            Problem { message, status } => { std.sys.Stdio.eprintln("PAC: $message"); status },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("PAC: $path: ${kind.message()}"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("PAC: invalid text encoding"); 1 },
+        }
+    }
+}

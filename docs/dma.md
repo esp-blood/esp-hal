@@ -56,7 +56,7 @@ and RX successful EOF. The selector policy follows the
 The fixed selector requires an explicit caller reservation.
 
 Run the [HAL checks](hal.md#build-and-check). The
-[host fixture](../tests/hal/dma.c) simulates descriptors, data movement,
+[host fixture](../tests/hal/dma.blood) simulates descriptors, data movement,
 status and stop faults. Silicon validation still needs dedicated internal
 allocations, byte comparisons, guards around all three regions, back-to-back
 copies, failure recovery and confirmation of the clock and trigger configuration.

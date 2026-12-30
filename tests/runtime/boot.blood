@@ -1,0 +1,77 @@
+namespace runtime
+
+priv fn check_app(nm: str, wrapped: bool) fails { Failure } {
+    let names = Set.new<str>()
+    for line in std.text.lines(nm) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() != 0 { names.insert(fields[fields.len() - 1].clone()) }
+    }
+    for name in ["blood_main", "esp32s3_uart_write", "esp32s3_uart_flush",
+                 "esp_blood_load32", "esp_blood_store32"] {
+        if !names.contains(name) { fail Failure { message: "missing $name" } }
+    }
+    if names.contains("__wrap_blood_main") != wrapped ||
+       names.contains("entry_roots") || names.contains("hello_anchor") {
+        fail Failure { message: "incorrect test entry or retained compiler anchor" }
+    }
+}
+
+priv fn check_boot(esp: str, dir: str, wrapped: bool)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let elf = "$dir/image.elf"
+    let image = "$dir/image.bin"
+    check_app(capture("xtensa-esp-elf-nm", [elf.clone()])?, wrapped)?
+    run(esp, ["verify", "--self-test", elf.clone(), image.clone()])?
+    run(esp, ["qemu", elf, image])?
+}
+
+priv fn boot(esp: str, tmp: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let sdk = std.sys.Fs.resolve(".")?
+    // Reuse exactly the same startup, HAL and application for both links.
+    for action in ["--prepare", "--reuse"] {
+        run(esp, ["build", "esp32s3", "hello", "$sdk/tests/rt/hello", "$tmp/hello",
+                  action.clone(), "$tmp/inputs"])?
+    }
+    check_boot(esp, "$tmp/hello", false)?
+    run(CC, ["-c", "tests/rt/windows.S", "-o", "$tmp/windows.o"])?
+    run(esp, ["build", "esp32s3", "hello", "$sdk/tests/rt/hello", "$tmp/windows", "--reuse", "$tmp/inputs",
+              "--ldflag", "-Wl,--wrap=blood_main", "--before", "$tmp/windows.o"])?
+    check_boot(esp, "$tmp/windows", true)?
+}
+
+priv fn corrupt_cookie(elf: str, data: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    // esp-rt/esp32s3/{ram.ld,start.S} put __rt_state first in .data.
+    // Change the word before packing so the ROM still sees a valid checksum.
+    let objcopy = "xtensa-esp-elf-objcopy"
+    run(objcopy, ["--dump-section", ".data=$data", elf.clone()])?
+    let bytes = std.sys.Fs.read(data)?
+    if bytes.len() < 4 { fail Failure { message: "missing startup cookie" } }
+    bytes.put_u32_le(0, 0)
+    std.sys.Fs.write(data, bytes)?
+    run(objcopy, ["--update-section", ".data=$data", elf.clone()])?
+}
+
+priv fn probe(esp: str, tmp: str, mode: str, expected: [str])
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let elf = "$tmp/$mode.elf"
+    let image = "$tmp/$mode.bin"
+    run(CC, ["-nostdlib", "-static", "-Wl,--gc-sections", "-T", "$RT/ram.ld",
+             "$tmp/start.o", "-D$mode", "tests/runtime/fixture.S", "-o", elf.clone()])?
+    if mode == "COOKIE" { corrupt_cookie(elf, "$tmp/cookie")? }
+    run(esp, ["pack", elf.clone(), image.clone()])?
+    let args: Vec<str> = ["qemu", elf, image]
+    for arg in expected { args.push(arg.clone()) }
+    run(esp, args)?
+}
+
+priv fn faults(esp: str, tmp: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    // esp-rt/esp32s3/start.S records the nonzero return (-13 as a 32-bit word).
+    probe(esp, tmp, "FAIL", ["--symbol", "__failed", "--state", "3", "--result", "4294967283"])?
+    // ESP-IDF v6.0.2 xtensa/esp32s3/include/xtensa/config/core-isa.h:
+    // XCHAL_DEBUG_VECOFS is level 6 at offset 0x280.
+    probe(esp, tmp, "TRAP", ["--symbol", "__faulted", "--state", "640", "--pc", "probe_site"])?
+    probe(esp, tmp, "COOKIE", ["--symbol", "__bad_ram", "--state", "4"])?
+}

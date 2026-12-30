@@ -2,14 +2,14 @@
 # Package Blood peripheral drivers with their Xtensa register access primitives.
 set -euo pipefail
 
+root=$(cd "$(dirname "$0")/.." && pwd)
 if [[ $# == 3 && $1 == esp32s3 && $3 == --native ]]; then
-    exec python3 "$(dirname "$0")/build-native-hal.py" "$2"
+    exec "${ESP:-esp}" abi hal "$root" "$2"
 fi
 if [[ $# != 2 || $1 != esp32s3 ]]; then
     echo "usage: $0 esp32s3 <output-directory> [--native]" >&2
     exit 2
 fi
-root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/esp-hal/esp32s3
 mkdir -p "$2"
 out=$(cd "$2" && pwd)

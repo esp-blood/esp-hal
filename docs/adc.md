@@ -68,7 +68,7 @@ configures the ADC reference and initial code over internal I²C. Raw counts
 from this Blood driver cannot be assumed to match that setup.
 
 Run `./tests/check-hal.sh host` from the repository root for
-[scripted register checks](../tests/hal/adc.c) and
+[scripted register checks](../tests/hal/adc.blood) and
 `./tests/check-hal.sh native` for freestanding Xtensa linkage. Actual pad
 isolation, event timing, recovery after timeout, signal settling and raw
 readings against known inputs still require a verified board.

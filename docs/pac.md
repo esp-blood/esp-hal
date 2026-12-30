@@ -19,30 +19,34 @@ register layout does not establish identical controller capabilities.
 
 The [lock file](../esp-hal/esp32s3/pac.lock) records the source revision
 and the SHA-256 digest of `pac.blood`. The SDK builds offline with these
-two files. Run the first check from the SDK root with Python 3. The
-second also needs the [host compiler](build.md#prepare-a-clean-cache).
+two files. Run the [Blood checker](../tests/pac) from the SDK root with
+`esp` on your PATH and the [host compiler](build.md#prepare-a-clean-cache)
+installed. Neither command needs an esp-pacs checkout.
 
 ```bash
-python3 tests/check-pac.py
-python3 tests/check-pac.py --blood
+esp run tests/pac
+esp run tests/pac --blood
 ```
 
-The [checker](../tests/check-pac.py) compares the generated file with its
-locked digest. The `--blood` option exercises every constant with the
-host compiler. Run the [HAL checks](hal.md#build-and-check) separately
-for Xtensa.
+The checker compares the complete file with its locked digest.
+`--blood` also generates a host test that reads every constant and runs
+the [host library build](build.md#compile-a-package) on a temporary copy
+of the HAL. Run the [HAL checks](hal.md#build-and-check) separately for
+Xtensa.
 
 ## Compare with the generator
 
 Keep a trusted local clone of [esp-blood/esp-pacs](https://github.com/esp-blood/esp-pacs)
 alongside this SDK. It must contain the commit named in `pac.lock`.
-The source check reads the generator, register map and header lock
-from the Git objects for that revision. It runs that generator in a
-temporary directory and compares the output byte for byte with the SDK
-snapshot. Local edits to the generator checkout do not affect the result.
+The source check reads the Blood package, register map and header lock
+from the Git objects for that revision. It runs `esp run` on the extracted
+`esp-pac` package in a temporary directory and compares the output byte
+for byte with the SDK snapshot. Local edits to the generator checkout do
+not affect the result. A missing object or a revision without the Blood
+generator fails the check offline.
 
 ```bash
-python3 tests/check-pac.py --source ../esp-pacs
+esp run tests/pac --source ../esp-pacs
 ```
 
 The generator repository owns the register descriptions, input validation
@@ -59,10 +63,13 @@ source comparisons and generated diff before updating the SDK. Set
 command writes both `pac.blood` and `pac.lock`.
 
 ```bash
-python3 tests/check-pac.py --source ../esp-pacs --update "${PAC_COMMIT:?set the reviewed esp-pacs commit}"
-python3 tests/check-pac.py --source ../esp-pacs
-python3 tests/check-pac.py --blood
+esp run tests/pac --source ../esp-pacs --update "${PAC_COMMIT:?set the reviewed esp-pacs commit}"
+esp run tests/pac --source ../esp-pacs
+esp run tests/pac --blood
 ```
+
+To test the proposed snapshot before replacing either file, add `--blood`
+to the update command.
 
 Review both files together and rerun the HAL checks before accepting the
 new revision. The map records selected numeric facts from Espressif

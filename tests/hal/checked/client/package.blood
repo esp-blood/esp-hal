@@ -1,0 +1,5 @@
+Package {
+    name: "checked_client"
+    caps: []
+    ffi: Ffi { symbols: ["probe", "esp32s3_gpio_read", "esp32s3_checked_test"] }
+}

@@ -68,11 +68,11 @@ The handler never allocates or invokes a console routine.
 
 ## Checks
 
-`./tests/check-rt-layout.sh` checks vector placement, the entry call, and
+`esp run tests/runtime layout` checks vector placement, the entry call, and
 BSS bounds. It rejects live TLS, constructors, unknown allocated
 sections and data that would overlap the stack.
-`python3 -B tests/rt/faults.py` runs three ROM images under Espressif QEMU.
+`esp run tests/runtime faults` runs three ROM images under Espressif QEMU.
 It verifies a nonzero return, a breakpoint, and a corrupt data word.
-These checks require the standalone Xtensa tools. The emulator checks also
-require esptool and QEMU with ESP32-S3 support. Measure watchdog timing
+Run both commands from the SDK root with the [standalone tools](standalone.md#prepare-the-tools).
+The fault tests require QEMU with ESP32-S3 support. Measure watchdog timing
 and stack margins separately on the intended hardware.

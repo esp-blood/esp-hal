@@ -1,0 +1,74 @@
+namespace backtrace
+
+@derive(Copy)
+priv struct Frame { pc: u64, sp: u64, live: bool }
+
+priv fn interrupted_pc(image: Image, cpu: Snapshot) -> u64 fails { Invalid } {
+    require(reg(cpu, "PC")? == image.faulted && reg(cpu, "VECBASE")? == image.vectors,
+            "CPU0 not at the ELF fault handler")?
+    let vector = load(cpu, image.state)?
+    let pc = load(cpu, image.fault_pc)?
+    // ESP-IDF v6.0.2 xtensa/esp32s3/include/xtensa/config/core-isa.h:
+    // level 2..7 vectors start at 0x180. EPSn holds the interrupted PS.
+    // PS.WOE and PS.EXCM are defined in xtensa/include/xtensa/corebits.h.
+    require(vector >= 0x180 && vector < 0x300 && vector % 0x40 == 0, "unsupported exception vector")?
+    let level = 2 + (vector - 0x180) / 0x40
+    require(reg(cpu, "EPC$level")? == pc, "inconsistent fault PC")?
+    require((reg(cpu, "EPS$level")? & 0x40010) == 0x40000, "nested exception or inactive windows")?
+    require(reg(cpu, "EXCSAVE1")? == reg(cpu, "A00")?, "return register not preserved")?
+    pc
+}
+
+priv fn trace(image: Image, cpu: Snapshot) -> Vec<Frame> needs { std.sys.Process }
+    fails { Invalid, std.sys.IoError } {
+    let pc = interrupted_pc(image, cpu)?
+    // Xtensa S3 core-isa.h: 64 physical registers in 16 groups. ENTRY rotates
+    // the window by the call width divided by four. Live windows take priority
+    // over stale values in the stack save area.
+    let base = reg(cpu, "WINDOWBASE")?
+    let live = reg(cpu, "WINDOWSTART")?
+    require(base < 16 && live < 0x10000 && (live & (1u64 << base)) != 0, "invalid register window")?
+    let sp = reg(cpu, "A01")?
+    require(reg(cpu, physical(base * 4))? == reg(cpu, "A00")? && reg(cpu, physical(base * 4 + 1))? == sp,
+            "register window mismatch")?
+    let frames = Vec.new<Frame>()
+    let previous = image.stack_bottom - 1
+    let calls = Map.new<u64, u64>()
+    while frames.len() < 64 {
+        require(image.vectors_end <= pc && pc < image.code_end, "PC outside executable code")?
+        let from_window = live != 0
+        let ra: u64 = 0
+        if from_window {
+            let bit = 1u64 << base
+            require((live & bit) != 0, "broken window chain")?
+            ra = reg(cpu, physical(base * 4))?
+            sp = reg(cpu, physical(base * 4 + 1))?
+            live = live ^ bit
+        } else {
+            // esp-rt/esp32s3/start.S saves caller a0 and a1 below the child's SP.
+            require(sp >= image.stack_bottom + 16 && cpu.memory.contains(sp - 16)
+                && cpu.memory.contains(sp - 12), "missing stack save area")?
+            ra = load(cpu, sp - 16)?
+            sp = load(cpu, sp - 12)?
+        }
+        require(previous < sp && sp < image.stack_top && sp % 16 == 0, "invalid stack pointer")?
+        frames.push(Frame { pc, sp, live: from_window })
+        if ra == 0 {
+            // esp-rt/esp32s3/start.S creates a 48-byte synthetic root frame.
+            require(live == 0 && sp == image.stack_top - 48 && image.start <= pc && pc < image.returned,
+                    "unexpected end of call chain")?
+            return frames
+        }
+        previous = sp
+        // esp-rs/esp-hal 2332dba esp-backtrace/src/xtensa.rs and ESP-IDF
+        // xtensa/include/esp_cpu_utils.h. Recover the calling instruction.
+        let step = ra >> 30
+        require(step != 0, "call0 frame unsupported")?
+        base = (base + 16 - step) % 16
+        pc = ((ra & 0x3fffffff) | 0x40000000) - 3
+        require(image.vectors_end <= pc && pc + 3 <= image.code_end, "call PC outside code")?
+        if !calls.contains(pc) { calls.insert(pc, call_width(image.path, pc)?) }
+        require(calls.lookup(pc) == .Some(step * 4), "window increment differs from call")?
+    }
+    fail Invalid { reason: "trace exceeds 64 frames" }
+}

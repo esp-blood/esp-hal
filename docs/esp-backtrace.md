@@ -1,16 +1,18 @@
 # ESP32-S3 crash backtraces
 
-[esp-backtrace](../esp-backtrace/decode.py) decodes an Espressif QEMU monitor
+[esp-backtrace](../esp-backtrace) decodes an Espressif QEMU monitor
 capture from CPU0 against the matching unstripped standalone esp-rt ELF.
-It runs on the host with Python 3 and the Xtensa `nm`, `objdump` and
-`addr2line` tools on PATH. It adds no symbol tables or printing to the image.
+It uses [host Blood 0.0.27](build.md#select-esp-tools) and the Xtensa
+`nm`, `objdump` and `addr2line` tools on `PATH`. It adds no symbol tables
+or printing to the image.
 
 ## Run the tests
 
-From the SDK root with the standalone S3 build tools and QEMU on PATH, run
+Run from the SDK root with the [standalone tools](standalone.md#prepare-the-tools)
+and QEMU on `PATH`.
 
 ```sh
-python3 tests/esp-backtrace/check.py
+esp run tests/esp-backtrace
 ```
 
 The test boots three images through emulated SPI flash. A Blood
@@ -37,13 +39,19 @@ xp /4096wx <__stack_bottom>
 
 The last command reads the full 16 KiB CPU0 stack reserved by
 [ram.ld](../esp-rt/esp32s3/ram.ld). It can be omitted if all callers are
-still in registers. For early boot faults, the [QEMU helper](../tests/rt/qemu.py)
-also accepts `run(image, tmp, state_address, stack=(base_address, word_count))`.
-Its third return value contains the monitor bytes. Keep captures private as
+still in registers. To capture an early boot fault directly from the
+emulator, run the following command from the SDK root with a matching
+QEMU image pair. Choose a new path for the capture.
+
+```sh
+esp qemu image.elf image.bin --symbol __faulted --capture monitor.txt --stack 4096
+```
+
+Decode the saved capture with the matching ELF. Keep captures private as
 they may contain application data. The decoder accepts at most 1 MiB.
 
 ```sh
-python3 esp-backtrace/decode.py image.elf monitor.txt
+esp run esp-backtrace image.elf monitor.txt
 ```
 
 Each line shows the frame index, instruction PC and SP in hex, register

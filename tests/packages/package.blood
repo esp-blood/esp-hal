@@ -1,0 +1,4 @@
+Package {
+    name: "packages"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

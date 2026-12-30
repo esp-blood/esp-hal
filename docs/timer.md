@@ -60,7 +60,7 @@ uses a single latch for both halves and decodes divider zero as 65536. The
 and [ESP-IDF low-level operations](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_hal_timg/esp32s3/include/hal/timer_ll.h)
 define the channel configuration, reload sequence and capture handshake.
 
-The [scripted host test](../tests/hal/timer.c) checks register addresses,
+The [scripted host test](../tests/hal/timer.blood) checks register addresses,
 values, operation order, busy and timeout handling, rollover and stop.
 The [Blood tests](../esp-hal/esp32s3/timer_tests.blood) cover divider
 encoding and modular subtraction. The Xtensa build verifies compilation.
